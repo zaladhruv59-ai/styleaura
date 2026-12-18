@@ -918,7 +918,7 @@ export function AdminProductFormPage() {
                       />
                     </div>
                     <p className="text-[11px] font-mono text-[#5C5852]">
-                      Optimizing and uploading to media storage ({mainUploadProgress}%)...
+                      Optimizing and uploading to ImageKit ({mainUploadProgress}%)...
                     </p>
                   </div>
                 )}

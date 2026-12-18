@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -8,8 +7,11 @@ import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
-import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
+import {
+  handleImageKitAuthHttp,
+  handleImageKitDeleteHttp,
+} from './api/_lib/imagekitAuth';
 import firebaseConfig from './firebase-applet-config.json';
 
 dotenv.config();
@@ -105,50 +107,11 @@ const adminApp = getApps().length
 const adminAuth = getAuth(adminApp);
 
 const BOOTSTRAP_ADMIN_EMAIL = 'zaladhruv59@gmail.com';
-const ALLOWED_FOLDERS = new Set([
-  'products',
-  'product-gallery',
-  'banners',
-  'categories',
-  'collections',
-]);
-const ALLOWED_MIME_TYPES = new Map<string, string>([
-  ['image/jpeg', '.jpg'],
-  ['image/jpg', '.jpg'],
-  ['image/png', '.png'],
-  ['image/webp', '.webp'],
-]);
-
 const UPLOADS_ROOT = path.resolve(process.cwd(), 'uploads');
-for (const folder of ALLOWED_FOLDERS) {
-  fs.mkdirSync(path.join(UPLOADS_ROOT, folder), { recursive: true });
-}
 
 interface AuthenticatedRequest extends Request {
   authUser?: DecodedIdToken;
   rawIdToken?: string;
-}
-
-function hasValidImageSignature(buffer: Buffer, mimeType: string): boolean {
-  if (buffer.length < 12) return false;
-  if (mimeType === 'image/jpeg' || mimeType === 'image/jpg') {
-    return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
-  }
-  if (mimeType === 'image/png') {
-    return (
-      buffer[0] === 0x89 &&
-      buffer[1] === 0x50 &&
-      buffer[2] === 0x4e &&
-      buffer[3] === 0x47
-    );
-  }
-  if (mimeType === 'image/webp') {
-    return (
-      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
-      buffer.subarray(8, 12).toString('ascii') === 'WEBP'
-    );
-  }
-  return false;
 }
 
 async function verifyAdminCaller(
@@ -197,182 +160,35 @@ async function verifyAdminCaller(
   }
 }
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: {
-    fileSize: 8 * 1024 * 1024,
-    files: 2,
-  },
-});
-
-let cachedStorageStatus: { checkedAt: number; firebaseStorageReady: boolean } | null = null;
-
-async function checkFirebaseStorageProvisioned(): Promise<boolean> {
-  const bucket = firebaseConfig.storageBucket?.trim();
-  if (!bucket) return false;
-  if (cachedStorageStatus && Date.now() - cachedStorageStatus.checkedAt < 5 * 60 * 1000) {
-    return cachedStorageStatus.firebaseStorageReady;
-  }
-  try {
-    const resp = await fetch(
-      `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(bucket)}/o`,
-      { signal: AbortSignal.timeout(2500) },
-    );
-    // 404 means Storage bucket does not exist / is not provisioned; 200/401/403 means bucket exists
-    const ready = resp.status !== 404;
-    cachedStorageStatus = { checkedAt: Date.now(), firebaseStorageReady: ready };
-    return ready;
-  } catch {
-    cachedStorageStatus = { checkedAt: Date.now(), firebaseStorageReady: false };
-    return false;
-  }
-}
-
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'styleaura-commerce' });
+    res.json({ ok: true, service: 'styleaura-commerce', mediaProvider: 'imagekit' });
   });
 
-  app.get('/api/storage-status', async (_req, res) => {
-    const firebaseStorageReady = await checkFirebaseStorageProvisioned();
-    res.json({
-      firebaseStorageReady,
-      serverStorageReady: true,
-    });
+  app.all('/api/imagekit-auth', async (req: Request, res: Response) => {
+    await handleImageKitAuthHttp(req, res);
   });
 
-  app.use(
-    '/uploads',
-    express.static(UPLOADS_ROOT, {
-      maxAge: '7d',
-      immutable: true,
-      setHeaders(res) {
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-      },
-    }),
-  );
+  app.all('/api/imagekit-delete', async (req: Request, res: Response) => {
+    await handleImageKitDeleteHttp(req, res);
+  });
 
-  const uploadMiddleware = upload.fields([
-    { name: 'file', maxCount: 1 },
-    { name: 'thumbnail', maxCount: 1 },
-  ]);
-
-  app.post(
-    '/api/upload',
-    verifyAdminCaller,
-    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-      uploadMiddleware(req, res, (err: unknown) => {
-        if (err) {
-          const message =
-            err instanceof Error
-              ? err.message
-              : 'Uploaded image could not be processed (max 8 MB).';
-          res.status(400).json({ error: message });
-          return;
-        }
-        next();
-      });
-    },
-    (req: AuthenticatedRequest, res: Response) => {
-      try {
-        const files = req.files as Record<string, Express.Multer.File[]> | undefined;
-        const mainFile = files?.file?.[0];
-        if (!mainFile) {
-          res.status(400).json({ error: 'Image file is required.' });
-          return;
-        }
-
-        const rawFolder =
-          typeof req.body?.folder === 'string' ? req.body.folder.trim() : 'products';
-        const folder = ALLOWED_FOLDERS.has(rawFolder) ? rawFolder : 'products';
-
-        const ext = ALLOWED_MIME_TYPES.get(mainFile.mimetype.toLowerCase());
-        if (!ext || !hasValidImageSignature(mainFile.buffer, mainFile.mimetype.toLowerCase())) {
-          res.status(400).json({
-            error: 'Invalid image format. Only JPG, JPEG, PNG, and WEBP are supported.',
-          });
-          return;
-        }
-
-        const id = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
-        const folderDir = path.resolve(UPLOADS_ROOT, folder);
-        if (!folderDir.startsWith(UPLOADS_ROOT + path.sep)) {
-          res.status(400).json({ error: 'Invalid target folder.' });
-          return;
-        }
-
-        const mainFilename = `${id}${ext}`;
-        const mainPath = path.resolve(folderDir, mainFilename);
-        if (!mainPath.startsWith(folderDir + path.sep)) {
-          res.status(400).json({ error: 'Invalid file path.' });
-          return;
-        }
-        fs.writeFileSync(mainPath, mainFile.buffer);
-
-        let thumbnailUrl = `/uploads/${folder}/${mainFilename}`;
-        const thumbFile = files?.thumbnail?.[0];
-        if (thumbFile) {
-          const thumbExt = ALLOWED_MIME_TYPES.get(thumbFile.mimetype.toLowerCase());
-          if (
-            thumbExt &&
-            hasValidImageSignature(thumbFile.buffer, thumbFile.mimetype.toLowerCase())
-          ) {
-            const thumbFilename = `${id}-thumb${thumbExt}`;
-            const thumbPath = path.resolve(folderDir, thumbFilename);
-            if (thumbPath.startsWith(folderDir + path.sep)) {
-              fs.writeFileSync(thumbPath, thumbFile.buffer);
-              thumbnailUrl = `/uploads/${folder}/${thumbFilename}`;
-            }
-          }
-        }
-
-        res.json({
-          url: `/uploads/${folder}/${mainFilename}`,
-          thumbnailUrl,
-          folder,
-          filename: mainFilename,
-          size: mainFile.size,
-        });
-      } catch (err) {
-        console.error('Upload error:', err);
-        res.status(500).json({ error: 'Image upload failed.' });
-      }
-    },
-  );
-
-  app.delete(
-    '/api/upload',
-    verifyAdminCaller,
-    (req: AuthenticatedRequest, res: Response) => {
-      try {
-        const targetUrl =
-          typeof req.body?.url === 'string' ? req.body.url.trim() : '';
-        if (!targetUrl.startsWith('/uploads/')) {
-          res.json({ deleted: false });
-          return;
-        }
-        const rel = targetUrl.slice('/uploads/'.length);
-        const resolved = path.resolve(UPLOADS_ROOT, rel);
-        if (
-          resolved.startsWith(UPLOADS_ROOT + path.sep) &&
-          fs.existsSync(resolved) &&
-          fs.statSync(resolved).isFile()
-        ) {
-          fs.unlinkSync(resolved);
-          res.json({ deleted: true });
-          return;
-        }
-        res.json({ deleted: false });
-      } catch (err) {
-        console.error('Delete upload error:', err);
-        res.status(500).json({ error: 'Could not delete uploaded image.' });
-      }
-    },
-  );
+  if (fs.existsSync(UPLOADS_ROOT)) {
+    app.use(
+      '/uploads',
+      express.static(UPLOADS_ROOT, {
+        maxAge: '7d',
+        immutable: true,
+        setHeaders(res) {
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+        },
+      }),
+    );
+  }
 
   app.post('/api/style-finder', async (req: Request, res: Response) => {
     try {

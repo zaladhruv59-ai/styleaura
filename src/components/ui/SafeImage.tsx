@@ -1,5 +1,10 @@
 import { useEffect, useState } from 'react';
 import { ImageOff } from 'lucide-react';
+import {
+  buildImageKitSrcSet,
+  buildOptimizedImageKitUrl,
+  isImageKitUrl,
+} from '../../utils/imagekit';
 
 interface SafeImageProps {
   src?: string;
@@ -7,6 +12,8 @@ interface SafeImageProps {
   className?: string;
   fallbackTitle?: string;
   eager?: boolean;
+  preferredWidth?: number;
+  sizes?: string;
 }
 
 export function SafeImage({
@@ -15,6 +22,8 @@ export function SafeImage({
   className = '',
   fallbackTitle,
   eager = false,
+  preferredWidth = 960,
+  sizes,
 }: SafeImageProps) {
   const [failed, setFailed] = useState(false);
 
@@ -37,9 +46,17 @@ export function SafeImage({
     );
   }
 
+  const imageKitOptimized = isImageKitUrl(src);
+  const resolvedSrc = imageKitOptimized
+    ? buildOptimizedImageKitUrl(src, { width: preferredWidth, quality: 84 })
+    : src;
+  const srcSet = imageKitOptimized ? buildImageKitSrcSet(src) : undefined;
+
   return (
     <img
-      src={src}
+      src={resolvedSrc}
+      srcSet={srcSet}
+      sizes={srcSet ? sizes || '(max-width: 768px) 92vw, 50vw' : undefined}
       alt={alt}
       referrerPolicy="no-referrer"
       loading={eager ? 'eager' : 'lazy'}

@@ -11,14 +11,12 @@ import {
   updateProfile,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
-import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 
 export const auth = getAuth(app);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const storage = getStorage(app);
 export const googleAuthProvider = new GoogleAuthProvider();
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'zaladhruv59@gmail.com';

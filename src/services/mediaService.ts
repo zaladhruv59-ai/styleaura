@@ -1,10 +1,14 @@
-import { deleteObject, getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
-import { auth, storage } from '../integrations/firebase';
+import { auth } from '../integrations/firebase';
 import {
   inferImageMimeType,
   isValidPersistedImageUrl,
   validateImageUploadFile,
 } from '../utils/catalog';
+import {
+  buildOptimizedImageKitUrl,
+  isImageKitUrl,
+  mapImageKitHttpError,
+} from '../utils/imagekit';
 
 export type MediaFolder =
   | 'products'
@@ -16,8 +20,20 @@ export type MediaFolder =
 export interface UploadedImageResult {
   url: string;
   thumbnailUrl: string;
-  provider: 'firebase-storage' | 'server-storage';
+  fileId?: string;
+  provider: 'imagekit';
 }
+
+interface ImageKitAuthResponse {
+  token?: string;
+  expire?: number;
+  signature?: string;
+  publicKey?: string;
+  urlEndpoint?: string;
+  error?: string;
+}
+
+const IMAGEKIT_UPLOAD_ENDPOINT = 'https://upload.imagekit.io/api/v1/files/upload';
 
 function mimeToExtension(mimeType: string): string {
   const normalized = mimeType.trim().toLowerCase();
@@ -79,106 +95,165 @@ async function resizeImageToBlob(
   }
 }
 
-let cachedFirebaseStorageReady: boolean | null = null;
-
-async function isFirebaseStorageReady(): Promise<boolean> {
-  if (cachedFirebaseStorageReady !== null) {
-    return cachedFirebaseStorageReady;
-  }
+async function fetchImageKitUploadAuth(idToken: string): Promise<{
+  token: string;
+  expire: number;
+  signature: string;
+  publicKey: string;
+  urlEndpoint: string;
+}> {
+  let response: Response;
   try {
-    const res = await fetch('/api/storage-status', {
-      signal: AbortSignal.timeout(2000),
+    response = await fetch('/api/imagekit-auth', {
+      method: 'GET',
+      cache: 'no-store',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+      signal: AbortSignal.timeout(10_000),
     });
-    if (!res.ok) {
-      cachedFirebaseStorageReady = false;
-      return false;
+  } catch (err) {
+    if (err instanceof Error && err.name === 'TimeoutError') {
+      throw new Error('Timed out contacting /api/imagekit-auth. Please try again.');
     }
-    const payload = (await res.json()) as { firebaseStorageReady?: boolean };
-    cachedFirebaseStorageReady = Boolean(payload.firebaseStorageReady);
-    return cachedFirebaseStorageReady;
-  } catch {
-    cachedFirebaseStorageReady = false;
-    return false;
+    throw new Error('Network error contacting /api/imagekit-auth.');
   }
+
+  let payload: ImageKitAuthResponse = {};
+  try {
+    payload = (await response.json()) as ImageKitAuthResponse;
+  } catch {
+    payload = {};
+  }
+
+  if (!response.ok) {
+    if (response.status === 404) {
+      throw new Error(
+        'Upload authentication failed with HTTP 404: /api/imagekit-auth was not found on this deployment.',
+      );
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new Error(
+        payload.error || 'Admin authentication is required to upload images to ImageKit.',
+      );
+    }
+    throw new Error(
+      payload.error || `Failed to obtain ImageKit upload signature (HTTP ${response.status}).`,
+    );
+  }
+
+  if (
+    !payload.token ||
+    !payload.signature ||
+    !payload.publicKey ||
+    !payload.urlEndpoint ||
+    typeof payload.expire !== 'number'
+  ) {
+    throw new Error('Server returned incomplete ImageKit authentication parameters.');
+  }
+
+  return {
+    token: payload.token,
+    expire: payload.expire,
+    signature: payload.signature,
+    publicKey: payload.publicKey,
+    urlEndpoint: payload.urlEndpoint,
+  };
 }
 
-function uploadViaExpressServer(
+function uploadDirectToImageKit(
   folder: MediaFolder,
   baseName: string,
   optimized: { blob: Blob; mimeType: string; ext: string },
-  thumbnail: { blob: Blob; mimeType: string; ext: string },
-  idToken: string,
+  authParams: {
+    token: string;
+    expire: number;
+    signature: string;
+    publicKey: string;
+  },
   onProgress?: (percent: number) => void,
 ): Promise<UploadedImageResult> {
   return new Promise((resolve, reject) => {
+    const fileName = `${baseName}${optimized.ext}`;
     const formData = new FormData();
-    formData.append('folder', folder);
     formData.append(
       'file',
-      new File([optimized.blob], `${baseName}${optimized.ext}`, {
+      new File([optimized.blob], fileName, {
         type: optimized.mimeType,
       }),
     );
-    formData.append(
-      'thumbnail',
-      new File([thumbnail.blob], `${baseName}-thumb${thumbnail.ext}`, {
-        type: thumbnail.mimeType,
-      }),
-    );
+    formData.append('fileName', fileName);
+    formData.append('publicKey', authParams.publicKey);
+    formData.append('signature', authParams.signature);
+    formData.append('expire', String(authParams.expire));
+    formData.append('token', authParams.token);
+    formData.append('folder', `/styleaura/${folder}`);
+    formData.append('useUniqueFileName', 'true');
 
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/upload');
-    xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
-    xhr.timeout = 45000;
+    xhr.open('POST', IMAGEKIT_UPLOAD_ENDPOINT);
+    xhr.timeout = 45_000;
 
     xhr.upload.onprogress = (evt) => {
       if (evt.lengthComputable && evt.total > 0) {
-        const pct = Math.min(95, Math.max(20, Math.round(20 + (evt.loaded / evt.total) * 75)));
+        const pct = Math.min(95, Math.max(25, Math.round(25 + (evt.loaded / evt.total) * 70)));
         onProgress?.(pct);
       }
     };
 
     xhr.onload = () => {
-      let payload: { url?: string; thumbnailUrl?: string; error?: string } = {};
+      let payload: {
+        url?: string;
+        fileId?: string;
+        thumbnailUrl?: string;
+        message?: string;
+      } = {};
       try {
         payload = JSON.parse(xhr.responseText || '{}') as {
           url?: string;
+          fileId?: string;
           thumbnailUrl?: string;
-          error?: string;
+          message?: string;
         };
       } catch {
         payload = {};
       }
 
       if (xhr.status < 200 || xhr.status >= 300) {
-        reject(new Error(payload.error || `Upload failed with HTTP ${xhr.status}.`));
+        reject(new Error(mapImageKitHttpError(xhr.status, payload.message)));
         return;
       }
 
       if (!isValidPersistedImageUrl(payload.url)) {
-        reject(new Error('Upload succeeded but server did not return a valid persisted image URL.'));
+        reject(
+          new Error('ImageKit upload completed without a valid persistent image URL.'),
+        );
         return;
       }
 
-      const persistedUrl = payload.url!.trim();
-      const persistedThumb = isValidPersistedImageUrl(payload.thumbnailUrl)
-        ? payload.thumbnailUrl!.trim()
-        : persistedUrl;
+      const persistedUrl = payload.url.trim();
+      const optimizedThumb = buildOptimizedImageKitUrl(persistedUrl, {
+        width: 480,
+        quality: 80,
+      });
 
       onProgress?.(100);
       resolve({
         url: persistedUrl,
-        thumbnailUrl: persistedThumb,
-        provider: 'server-storage',
+        thumbnailUrl: isValidPersistedImageUrl(optimizedThumb)
+          ? optimizedThumb
+          : persistedUrl,
+        fileId: payload.fileId,
+        provider: 'imagekit',
       });
     };
 
     xhr.onerror = () => {
-      reject(new Error('Network error while uploading image to media storage.'));
+      reject(new Error(mapImageKitHttpError(0)));
     };
 
     xhr.ontimeout = () => {
-      reject(new Error('Image upload timed out. Please try again.'));
+      reject(new Error('ImageKit upload timed out after 45 seconds. Please try again.'));
     };
 
     xhr.send(formData);
@@ -202,97 +277,37 @@ export async function uploadProductImage(
   }
 
   onProgress?.(5);
-  const [optimized, thumbnail] = await Promise.all([
+  const [optimized, idToken] = await Promise.all([
     resizeImageToBlob(file, 1600, 0.88),
-    resizeImageToBlob(file, 480, 0.8),
+    currentUser.getIdToken(),
   ]);
   onProgress?.(15);
 
-  const idToken = await currentUser.getIdToken();
+  const authParams = await fetchImageKitUploadAuth(idToken);
+  onProgress?.(22);
+
   const baseName = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
-  if (await isFirebaseStorageReady()) {
-    try {
-      storage.maxUploadRetryTime = 8000;
-      storage.maxOperationRetryTime = 8000;
-      const mainRef = ref(storage, `${folder}/${baseName}${optimized.ext}`);
-      const thumbRef = ref(storage, `${folder}/${baseName}-thumb${thumbnail.ext}`);
-
-      await new Promise<void>((resolve, reject) => {
-        const task = uploadBytesResumable(mainRef, optimized.blob, {
-          contentType: optimized.mimeType,
-        });
-        task.on(
-          'state_changed',
-          (snap) => {
-            if (snap.totalBytes > 0) {
-              const pct = Math.min(
-                90,
-                Math.max(20, Math.round(20 + (snap.bytesTransferred / snap.totalBytes) * 70)),
-              );
-              onProgress?.(pct);
-            }
-          },
-          (err) => reject(err),
-          () => resolve(),
-        );
-      });
-
-      await new Promise<void>((resolve, reject) => {
-        const thumbTask = uploadBytesResumable(thumbRef, thumbnail.blob, {
-          contentType: thumbnail.mimeType,
-        });
-        thumbTask.on('state_changed', undefined, (err) => reject(err), () => resolve());
-      });
-
-      const [url, thumbnailUrl] = await Promise.all([
-        getDownloadURL(mainRef),
-        getDownloadURL(thumbRef),
-      ]);
-
-      if (!isValidPersistedImageUrl(url)) {
-        throw new Error('Firebase Storage did not return a valid download URL.');
-      }
-
-      onProgress?.(100);
-      return {
-        url,
-        thumbnailUrl: isValidPersistedImageUrl(thumbnailUrl) ? thumbnailUrl : url,
-        provider: 'firebase-storage',
-      };
-    } catch {
-      cachedFirebaseStorageReady = false;
-    }
-  }
-
-  return uploadViaExpressServer(folder, baseName, optimized, thumbnail, idToken, onProgress);
+  return uploadDirectToImageKit(folder, baseName, optimized, authParams, onProgress);
 }
 
 export async function deleteUploadedImage(url: string): Promise<void> {
-  if (!url) return;
+  if (!url || !isImageKitUrl(url)) return;
+
   await auth.authStateReady();
   const currentUser = auth.currentUser;
   if (!currentUser) return;
 
-  if (url.includes('firebasestorage.googleapis.com')) {
-    try {
-      const fileRef = ref(storage, url);
-      await deleteObject(fileRef);
-    } catch {
-      // Ignore if object already removed
-    }
-    return;
-  }
-
-  if (url.startsWith('/uploads/')) {
+  try {
     const idToken = await currentUser.getIdToken();
-    await fetch('/api/upload', {
-      method: 'DELETE',
+    await fetch('/api/imagekit-delete', {
+      method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${idToken}`,
       },
       body: JSON.stringify({ url }),
-    }).catch(() => undefined);
+    });
+  } catch {
+    // Non-blocking cleanup for replaced/removed media
   }
 }
