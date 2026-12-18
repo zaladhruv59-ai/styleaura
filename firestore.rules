@@ -465,10 +465,9 @@ service cloud.firestore {
         allow get: if isValidId(uid)
           && isValidId(collectionId)
           && isOwner(uid)
-          && existing().userId == request.auth.uid;
+          && (resource == null || existing().userId == request.auth.uid);
         allow list: if isValidId(uid)
-          && isOwner(uid)
-          && existing().userId == request.auth.uid;
+          && isOwner(uid);
         allow create: if isValidId(uid)
           && isValidId(collectionId)
           && isOwner(uid)
@@ -561,10 +560,9 @@ service cloud.firestore {
       allow get: if isValidId(uid)
         && isValidId(productId)
         && isOwner(uid)
-        && existing().userId == request.auth.uid;
+        && (resource == null || existing().userId == request.auth.uid);
       allow list: if isValidId(uid)
-        && isOwner(uid)
-        && existing().userId == request.auth.uid;
+        && isOwner(uid);
       allow create: if isValidId(uid)
         && isValidId(productId)
         && isOwner(uid)
@@ -581,10 +579,9 @@ service cloud.firestore {
       allow get: if isValidId(uid)
         && isValidId(itemId)
         && isOwner(uid)
-        && existing().userId == request.auth.uid;
+        && (resource == null || existing().userId == request.auth.uid);
       allow list: if isValidId(uid)
-        && isOwner(uid)
-        && existing().userId == request.auth.uid;
+        && isOwner(uid);
       allow create: if isValidId(uid)
         && isValidId(itemId)
         && isOwner(uid)

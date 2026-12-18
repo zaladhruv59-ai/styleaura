@@ -62,6 +62,7 @@ import {
   generateComplianceReference,
   sanitizeTextInput,
 } from '../utils/compliance';
+import { isValidPersistedImageUrl } from '../utils/catalog';
 import {
   chunkOperations,
   clampPageSize,
@@ -635,6 +636,9 @@ export async function saveProduct(
   product: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>,
   existingId?: string,
 ): Promise<string> {
+  if (!isValidPersistedImageUrl(product.mainImageUrl)) {
+    throw new Error('A valid uploaded main product photograph URL is required before saving.');
+  }
   const id = existingId || makeId('prod');
   const path = `products/${id}`;
   try {

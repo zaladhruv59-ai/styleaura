@@ -4,6 +4,7 @@ import {
   buildComparisonMatrix,
   calculateDiscountPercent,
   filterAndSortProducts,
+  isValidPersistedImageUrl,
   slugify,
   validateAffiliateUrl,
   validateImageUploadFile,
@@ -107,8 +108,21 @@ test('validateAffiliateUrl rejects javascript/localhost and normalizes https', (
 
 test('validateImageUploadFile enforces format and size bounds', () => {
   assert.equal(validateImageUploadFile({ type: 'image/webp', size: 102400 }).valid, true);
+  assert.equal(validateImageUploadFile({ type: '', name: 'photo.jpg', size: 204800 }).valid, true);
   assert.equal(validateImageUploadFile({ type: 'image/svg+xml', size: 1024 }).valid, false);
   assert.equal(validateImageUploadFile({ type: 'image/png', size: 9 * 1024 * 1024 }).valid, false);
+});
+
+test('isValidPersistedImageUrl rejects blob/data/empty URLs and accepts persisted storage URLs', () => {
+  assert.equal(isValidPersistedImageUrl(''), false);
+  assert.equal(isValidPersistedImageUrl('blob:http://localhost:3000/abc-123'), false);
+  assert.equal(isValidPersistedImageUrl('data:image/png;base64,iVBORw0KGgo='), false);
+  assert.equal(isValidPersistedImageUrl('/uploads/products/173456-abcdef.webp'), true);
+  assert.equal(isValidPersistedImageUrl('/src/assets/images/sample.jpg'), true);
+  assert.equal(
+    isValidPersistedImageUrl('https://firebasestorage.googleapis.com/v0/b/demo/o/products%2F1.webp?alt=media'),
+    true,
+  );
 });
 
 test('filterAndSortProducts filters by platform, search, price, and sorts', () => {

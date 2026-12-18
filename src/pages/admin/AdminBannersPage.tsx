@@ -9,6 +9,7 @@ import {
 } from '../../services/firestoreService';
 import { uploadProductImage } from '../../services/mediaService';
 import type { Banner } from '../../types';
+import { isValidPersistedImageUrl } from '../../utils/catalog';
 import { AdminLayout } from './AdminLayout';
 
 export function AdminBannersPage() {
@@ -51,11 +52,15 @@ export function AdminBannersPage() {
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setError('');
     setUploading(true);
     try {
       const res = await uploadProductImage(file, 'banners');
+      if (!isValidPersistedImageUrl(res.url)) {
+        throw new Error('Upload finished without a valid image URL.');
+      }
       setImageUrl(res.url);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Banner upload failed.');
@@ -66,12 +71,16 @@ export function AdminBannersPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (uploading) {
+      setError('Please wait for the banner image upload to finish before saving.');
+      return;
+    }
     setError('');
     if (!title.trim()) {
       setError('Banner title is required.');
       return;
     }
-    if (!imageUrl) {
+    if (!isValidPersistedImageUrl(imageUrl)) {
       setError('Please upload a banner image.');
       return;
     }

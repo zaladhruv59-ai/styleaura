@@ -91,13 +91,37 @@ export function validateSafeHref(rawUrl: string | undefined): string {
   return '#';
 }
 
+const EXTENSION_TO_MIME: Record<string, string> = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+};
+
+export function inferImageMimeType(file: { type?: string; name?: string }): string {
+  const rawType = (file.type || '').trim().toLowerCase();
+  if (rawType) {
+    return rawType === 'image/jpg' ? 'image/jpeg' : rawType;
+  }
+  const lowerName = (file.name || '').trim().toLowerCase();
+  const dotIdx = lowerName.lastIndexOf('.');
+  if (dotIdx >= 0) {
+    const ext = lowerName.slice(dotIdx);
+    if (EXTENSION_TO_MIME[ext]) {
+      return EXTENSION_TO_MIME[ext];
+    }
+  }
+  return '';
+}
+
 export function validateImageUploadFile(file: {
   type: string;
   size: number;
   name?: string;
 }): { valid: boolean; error?: string } {
   const allowed = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
-  if (!allowed.includes(file.type.toLowerCase())) {
+  const effectiveType = inferImageMimeType(file);
+  if (!allowed.includes(effectiveType)) {
     return {
       valid: false,
       error: 'Only JPG, JPEG, PNG, and WEBP image files are supported.',
@@ -111,6 +135,36 @@ export function validateImageUploadFile(file: {
     };
   }
   return { valid: true };
+}
+
+export function isValidPersistedImageUrl(rawUrl: string | undefined): rawUrl is string {
+  if (!rawUrl) return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith('blob:') ||
+    lower.startsWith('data:') ||
+    lower.startsWith('javascript:')
+  ) {
+    return false;
+  }
+  if (
+    trimmed.startsWith('/uploads/') ||
+    trimmed.startsWith('/src/assets/') ||
+    trimmed.startsWith('/images/')
+  ) {
+    return trimmed.length > 8;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      parsed.hostname.length > 0
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function filterAndSortProducts(

@@ -205,6 +205,29 @@ const upload = multer({
   },
 });
 
+let cachedStorageStatus: { checkedAt: number; firebaseStorageReady: boolean } | null = null;
+
+async function checkFirebaseStorageProvisioned(): Promise<boolean> {
+  const bucket = firebaseConfig.storageBucket?.trim();
+  if (!bucket) return false;
+  if (cachedStorageStatus && Date.now() - cachedStorageStatus.checkedAt < 5 * 60 * 1000) {
+    return cachedStorageStatus.firebaseStorageReady;
+  }
+  try {
+    const resp = await fetch(
+      `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(bucket)}/o`,
+      { signal: AbortSignal.timeout(2500) },
+    );
+    // 404 means Storage bucket does not exist / is not provisioned; 200/401/403 means bucket exists
+    const ready = resp.status !== 404;
+    cachedStorageStatus = { checkedAt: Date.now(), firebaseStorageReady: ready };
+    return ready;
+  } catch {
+    cachedStorageStatus = { checkedAt: Date.now(), firebaseStorageReady: false };
+    return false;
+  }
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
@@ -212,6 +235,14 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'styleaura-commerce' });
+  });
+
+  app.get('/api/storage-status', async (_req, res) => {
+    const firebaseStorageReady = await checkFirebaseStorageProvisioned();
+    res.json({
+      firebaseStorageReady,
+      serverStorageReady: true,
+    });
   });
 
   app.use(
@@ -225,13 +256,27 @@ async function startServer() {
     }),
   );
 
+  const uploadMiddleware = upload.fields([
+    { name: 'file', maxCount: 1 },
+    { name: 'thumbnail', maxCount: 1 },
+  ]);
+
   app.post(
     '/api/upload',
     verifyAdminCaller,
-    upload.fields([
-      { name: 'file', maxCount: 1 },
-      { name: 'thumbnail', maxCount: 1 },
-    ]),
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      uploadMiddleware(req, res, (err: unknown) => {
+        if (err) {
+          const message =
+            err instanceof Error
+              ? err.message
+              : 'Uploaded image could not be processed (max 8 MB).';
+          res.status(400).json({ error: message });
+          return;
+        }
+        next();
+      });
+    },
     (req: AuthenticatedRequest, res: Response) => {
       try {
         const files = req.files as Record<string, Express.Multer.File[]> | undefined;

@@ -56,6 +56,7 @@ export function AdminCollectionsPage() {
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setError('');
     setUploading(true);
@@ -77,6 +78,10 @@ export function AdminCollectionsPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (uploading) {
+      setError('Please wait for the cover image upload to finish before saving.');
+      return;
+    }
     if (!name.trim()) return;
     setError('');
     setSaving(true);

@@ -42,6 +42,7 @@ export function AdminCategoriesPage() {
   const [sortOrder, setSortOrder] = useState(1);
   const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
 
   const load = async () => {
     const list = await fetchCategories(true);
@@ -63,16 +64,21 @@ export function AdminCategoriesPage() {
     setAccentColor('#FF5532');
     setIsVisible(true);
     setSortOrder(categories.length + 1);
+    setError('');
   };
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    setError('');
     setUploading(true);
     try {
       const res = await uploadProductImage(file, 'categories');
       setImageUrl(res.url);
       setThumbnailUrl(res.thumbnailUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Category image upload failed.');
     } finally {
       setUploading(false);
     }
@@ -80,7 +86,12 @@ export function AdminCategoriesPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (uploading) {
+      setError('Please wait for the image upload to finish before saving.');
+      return;
+    }
     if (!name.trim()) return;
+    setError('');
     setSaving(true);
     try {
       await saveCategory(
@@ -99,6 +110,8 @@ export function AdminCategoriesPage() {
       );
       resetForm();
       await Promise.all([load(), refreshCatalog()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save category.');
     } finally {
       setSaving(false);
     }
@@ -128,6 +141,12 @@ export function AdminCategoriesPage() {
             Configure shopping departments, editorial cover imagery, visibility order, and styling presets.
           </p>
         </div>
+
+        {error && (
+          <div className="p-3.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
+            {error}
+          </div>
+        )}
 
         <form
           onSubmit={handleSubmit}

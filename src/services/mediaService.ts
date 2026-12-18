@@ -1,6 +1,10 @@
-import { deleteObject, getDownloadURL, ref, uploadBytes } from 'firebase/storage';
+import { deleteObject, getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
 import { auth, storage } from '../integrations/firebase';
-import { validateImageUploadFile } from '../utils/catalog';
+import {
+  inferImageMimeType,
+  isValidPersistedImageUrl,
+  validateImageUploadFile,
+} from '../utils/catalog';
 
 export type MediaFolder =
   | 'products'
@@ -15,85 +19,98 @@ export interface UploadedImageResult {
   provider: 'firebase-storage' | 'server-storage';
 }
 
+function mimeToExtension(mimeType: string): string {
+  const normalized = mimeType.trim().toLowerCase();
+  if (normalized === 'image/webp') return '.webp';
+  if (normalized === 'image/png') return '.png';
+  return '.jpg';
+}
+
 async function resizeImageToBlob(
   file: File,
   maxDimension: number,
   quality: number,
 ): Promise<{ blob: Blob; mimeType: string; ext: string }> {
-  const bitmap = await createImageBitmap(file);
-  const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
-  const targetWidth = Math.max(1, Math.round(bitmap.width * scale));
-  const targetHeight = Math.max(1, Math.round(bitmap.height * scale));
+  const fallbackMime = inferImageMimeType(file) || 'image/jpeg';
+  const fallbackExt = mimeToExtension(fallbackMime);
 
-  const canvas = document.createElement('canvas');
-  canvas.width = targetWidth;
-  canvas.height = targetHeight;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    bitmap.close();
+  try {
+    const bitmap = await createImageBitmap(file);
+    try {
+      const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
+      const targetWidth = Math.max(1, Math.round(bitmap.width * scale));
+      const targetHeight = Math.max(1, Math.round(bitmap.height * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        return { blob: file, mimeType: fallbackMime, ext: fallbackExt };
+      }
+      ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
+
+      const preferWebp = fallbackMime === 'image/webp' || fallbackMime === 'image/png';
+      const targetMime = preferWebp ? 'image/webp' : 'image/jpeg';
+
+      const blob = await new Promise<Blob | null>((resolve) => {
+        canvas.toBlob((result) => resolve(result), targetMime, quality);
+      });
+
+      if (!blob || blob.size === 0) {
+        return { blob: file, mimeType: fallbackMime, ext: fallbackExt };
+      }
+
+      const actualMime = (blob.type || targetMime).toLowerCase();
+      return {
+        blob,
+        mimeType: actualMime,
+        ext: mimeToExtension(actualMime),
+      };
+    } finally {
+      bitmap.close();
+    }
+  } catch {
     return {
       blob: file,
-      mimeType: file.type || 'image/jpeg',
-      ext: file.type === 'image/png' ? '.png' : '.jpg',
+      mimeType: fallbackMime,
+      ext: fallbackExt,
     };
   }
-  ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
-  bitmap.close();
-
-  const preferWebp = file.type === 'image/webp' || file.type === 'image/png';
-  const targetMime = preferWebp ? 'image/webp' : 'image/jpeg';
-  const ext = preferWebp ? '.webp' : '.jpg';
-
-  const blob = await new Promise<Blob>((resolve) => {
-    canvas.toBlob(
-      (result) => {
-        if (result) resolve(result);
-        else resolve(file);
-      },
-      targetMime,
-      quality,
-    );
-  });
-
-  return { blob, mimeType: targetMime, ext };
 }
 
-export async function uploadProductImage(
-  file: File,
-  folder: MediaFolder = 'products',
-): Promise<UploadedImageResult> {
-  const check = validateImageUploadFile(file);
-  if (!check.valid) {
-    throw new Error(check.error ?? 'Invalid image file.');
+let cachedFirebaseStorageReady: boolean | null = null;
+
+async function isFirebaseStorageReady(): Promise<boolean> {
+  if (cachedFirebaseStorageReady !== null) {
+    return cachedFirebaseStorageReady;
   }
-
-  await auth.authStateReady();
-  const currentUser = auth.currentUser;
-  if (!currentUser) {
-    throw new Error('Admin sign-in is required to upload images.');
-  }
-
-  const [optimized, thumbnail] = await Promise.all([
-    resizeImageToBlob(file, 1600, 0.88),
-    resizeImageToBlob(file, 480, 0.8),
-  ]);
-
-  const idToken = await currentUser.getIdToken();
-  const baseName = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
-  // Attempt Firebase Storage first when configured & rules allow, else persist via Express server storage
   try {
-    const mainRef = ref(storage, `${folder}/${baseName}${optimized.ext}`);
-    const thumbRef = ref(storage, `${folder}/${baseName}-thumb${thumbnail.ext}`);
-    await uploadBytes(mainRef, optimized.blob, { contentType: optimized.mimeType });
-    await uploadBytes(thumbRef, thumbnail.blob, { contentType: thumbnail.mimeType });
-    const [url, thumbnailUrl] = await Promise.all([
-      getDownloadURL(mainRef),
-      getDownloadURL(thumbRef),
-    ]);
-    return { url, thumbnailUrl, provider: 'firebase-storage' };
+    const res = await fetch('/api/storage-status', {
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!res.ok) {
+      cachedFirebaseStorageReady = false;
+      return false;
+    }
+    const payload = (await res.json()) as { firebaseStorageReady?: boolean };
+    cachedFirebaseStorageReady = Boolean(payload.firebaseStorageReady);
+    return cachedFirebaseStorageReady;
   } catch {
-    // Fallback to authenticated Express persistent media storage
+    cachedFirebaseStorageReady = false;
+    return false;
+  }
+}
+
+function uploadViaExpressServer(
+  folder: MediaFolder,
+  baseName: string,
+  optimized: { blob: Blob; mimeType: string; ext: string },
+  thumbnail: { blob: Blob; mimeType: string; ext: string },
+  idToken: string,
+  onProgress?: (percent: number) => void,
+): Promise<UploadedImageResult> {
+  return new Promise((resolve, reject) => {
     const formData = new FormData();
     formData.append('folder', folder);
     formData.append(
@@ -109,32 +126,146 @@ export async function uploadProductImage(
       }),
     );
 
-    const response = await fetch('/api/upload', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: formData,
-    });
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/upload');
+    xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
+    xhr.timeout = 45000;
 
-    if (!response.ok) {
-      const payload = (await response.json().catch(() => ({}))) as {
-        error?: string;
-      };
-      throw new Error(payload.error || 'Failed to upload image.');
-    }
-
-    const data = (await response.json()) as {
-      url: string;
-      thumbnailUrl: string;
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && evt.total > 0) {
+        const pct = Math.min(95, Math.max(20, Math.round(20 + (evt.loaded / evt.total) * 75)));
+        onProgress?.(pct);
+      }
     };
 
-    return {
-      url: data.url,
-      thumbnailUrl: data.thumbnailUrl,
-      provider: 'server-storage',
+    xhr.onload = () => {
+      let payload: { url?: string; thumbnailUrl?: string; error?: string } = {};
+      try {
+        payload = JSON.parse(xhr.responseText || '{}') as {
+          url?: string;
+          thumbnailUrl?: string;
+          error?: string;
+        };
+      } catch {
+        payload = {};
+      }
+
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(new Error(payload.error || `Upload failed with HTTP ${xhr.status}.`));
+        return;
+      }
+
+      if (!isValidPersistedImageUrl(payload.url)) {
+        reject(new Error('Upload succeeded but server did not return a valid persisted image URL.'));
+        return;
+      }
+
+      const persistedUrl = payload.url!.trim();
+      const persistedThumb = isValidPersistedImageUrl(payload.thumbnailUrl)
+        ? payload.thumbnailUrl!.trim()
+        : persistedUrl;
+
+      onProgress?.(100);
+      resolve({
+        url: persistedUrl,
+        thumbnailUrl: persistedThumb,
+        provider: 'server-storage',
+      });
     };
+
+    xhr.onerror = () => {
+      reject(new Error('Network error while uploading image to media storage.'));
+    };
+
+    xhr.ontimeout = () => {
+      reject(new Error('Image upload timed out. Please try again.'));
+    };
+
+    xhr.send(formData);
+  });
+}
+
+export async function uploadProductImage(
+  file: File,
+  folder: MediaFolder = 'products',
+  onProgress?: (percent: number) => void,
+): Promise<UploadedImageResult> {
+  const check = validateImageUploadFile(file);
+  if (!check.valid) {
+    throw new Error(check.error ?? 'Invalid image file.');
   }
+
+  await auth.authStateReady();
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Admin sign-in is required to upload images.');
+  }
+
+  onProgress?.(5);
+  const [optimized, thumbnail] = await Promise.all([
+    resizeImageToBlob(file, 1600, 0.88),
+    resizeImageToBlob(file, 480, 0.8),
+  ]);
+  onProgress?.(15);
+
+  const idToken = await currentUser.getIdToken();
+  const baseName = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  if (await isFirebaseStorageReady()) {
+    try {
+      storage.maxUploadRetryTime = 8000;
+      storage.maxOperationRetryTime = 8000;
+      const mainRef = ref(storage, `${folder}/${baseName}${optimized.ext}`);
+      const thumbRef = ref(storage, `${folder}/${baseName}-thumb${thumbnail.ext}`);
+
+      await new Promise<void>((resolve, reject) => {
+        const task = uploadBytesResumable(mainRef, optimized.blob, {
+          contentType: optimized.mimeType,
+        });
+        task.on(
+          'state_changed',
+          (snap) => {
+            if (snap.totalBytes > 0) {
+              const pct = Math.min(
+                90,
+                Math.max(20, Math.round(20 + (snap.bytesTransferred / snap.totalBytes) * 70)),
+              );
+              onProgress?.(pct);
+            }
+          },
+          (err) => reject(err),
+          () => resolve(),
+        );
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        const thumbTask = uploadBytesResumable(thumbRef, thumbnail.blob, {
+          contentType: thumbnail.mimeType,
+        });
+        thumbTask.on('state_changed', undefined, (err) => reject(err), () => resolve());
+      });
+
+      const [url, thumbnailUrl] = await Promise.all([
+        getDownloadURL(mainRef),
+        getDownloadURL(thumbRef),
+      ]);
+
+      if (!isValidPersistedImageUrl(url)) {
+        throw new Error('Firebase Storage did not return a valid download URL.');
+      }
+
+      onProgress?.(100);
+      return {
+        url,
+        thumbnailUrl: isValidPersistedImageUrl(thumbnailUrl) ? thumbnailUrl : url,
+        provider: 'firebase-storage',
+      };
+    } catch {
+      cachedFirebaseStorageReady = false;
+    }
+  }
+
+  return uploadViaExpressServer(folder, baseName, optimized, thumbnail, idToken, onProgress);
 }
 
 export async function deleteUploadedImage(url: string): Promise<void> {

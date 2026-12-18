@@ -1,6 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Eye, Plus, Trash2, Upload, Wand2 } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Eye,
+  Loader2,
+  Plus,
+  Trash2,
+  Upload,
+  Wand2,
+} from 'lucide-react';
 import { SafeImage } from '../../components/ui/SafeImage';
 import { useStore } from '../../contexts/StoreContext';
 import {
@@ -24,8 +33,10 @@ import type {
 import { applyAffiliateTagToUrl } from '../../utils/affiliateTools';
 import {
   calculateDiscountPercent,
+  isValidPersistedImageUrl,
   slugify,
   validateAffiliateUrl,
+  validateImageUploadFile,
 } from '../../utils/catalog';
 import { AdminLayout } from './AdminLayout';
 
@@ -65,93 +76,236 @@ export function AdminProductFormPage() {
   const [specifications, setSpecifications] = useState<ProductSpecification[]>([]);
   const [variants, setVariants] = useState<ProductVariant[]>([]);
 
+  const [loadingProduct, setLoadingProduct] = useState(Boolean(id));
   const [uploadingMain, setUploadingMain] = useState(false);
+  const [mainUploadStatus, setMainUploadStatus] = useState<
+    'idle' | 'uploading' | 'uploaded' | 'error'
+  >('idle');
+  const [mainUploadProgress, setMainUploadProgress] = useState(0);
+  const [mainUploadError, setMainUploadError] = useState('');
   const [uploadingGallery, setUploadingGallery] = useState(false);
+  const [galleryUploadProgress, setGalleryUploadProgress] = useState(0);
+  const [galleryError, setGalleryError] = useState('');
   const [saving, setSaving] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [error, setError] = useState('');
 
-  useEffect(() => {
-    void (async () => {
-      const cats = await fetchCategories(true);
-      setCategories(cats);
-      if (!isEditing && cats.length > 0) {
-        setCategoryId(cats[0].id);
-      }
+  const latestMainUploadIdRef = useRef(0);
+  const mainPreviewObjectUrlRef = useRef<string | null>(null);
+  const initialSavedImageUrlRef = useRef<string | null>(null);
+  const replacedSavedImageRef = useRef<string | null>(null);
 
-      if (id) {
-        const found = await fetchProductById(id);
-        if (found) {
-          setName(found.name);
-          setSlug(found.slug);
-          setDescription(found.description || '');
-          setCategoryId(found.categoryId);
-          setSubcategory(found.subcategory || '');
-          setBrand(found.brand || '');
-          setPlatform(found.platform);
-          setCurrentPrice(String(found.currentPrice));
-          setOriginalPrice(found.originalPrice ? String(found.originalPrice) : '');
-          setRating(found.rating ? String(found.rating) : '');
-          setReviewCount(found.reviewCount ? String(found.reviewCount) : '0');
-          setAffiliateUrl(found.affiliateUrl);
-          setLastPriceVerifiedAt(
-            found.lastPriceVerifiedAt || new Date().toISOString().slice(0, 10),
-          );
-          setRetailerOffers(found.retailerOffers || []);
-          setModelUrl(found.modelUrl || '');
-          setStatus(found.status);
-          setIsFeatured(found.isFeatured);
-          setIsTrending(found.isTrending);
-          setMainImageUrl(found.mainImageUrl);
-          setMainThumbnailUrl(found.mainThumbnailUrl || found.mainImageUrl);
-          setGalleryImages(found.galleryImages || []);
-          setSpecifications(found.specifications || []);
-          setVariants(found.variants || []);
+  const clearLocalMainPreview = useCallback(() => {
+    if (mainPreviewObjectUrlRef.current) {
+      URL.revokeObjectURL(mainPreviewObjectUrlRef.current);
+      mainPreviewObjectUrlRef.current = null;
+    }
+    setMainPreviewLocal('');
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (mainPreviewObjectUrlRef.current) {
+        URL.revokeObjectURL(mainPreviewObjectUrlRef.current);
+        mainPreviewObjectUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    setLoadingProduct(Boolean(id));
+    void (async () => {
+      try {
+        const cats = await fetchCategories(true);
+        if (!active) return;
+        setCategories(cats);
+        if (!isEditing && cats.length > 0) {
+          setCategoryId(cats[0].id);
+        }
+
+        if (id) {
+          const found = await fetchProductById(id);
+          if (!active) return;
+          if (found) {
+            setName(found.name);
+            setSlug(found.slug);
+            setDescription(found.description || '');
+            setCategoryId(found.categoryId);
+            setSubcategory(found.subcategory || '');
+            setBrand(found.brand || '');
+            setPlatform(found.platform);
+            setCurrentPrice(String(found.currentPrice));
+            setOriginalPrice(found.originalPrice ? String(found.originalPrice) : '');
+            setRating(found.rating ? String(found.rating) : '');
+            setReviewCount(found.reviewCount ? String(found.reviewCount) : '0');
+            setAffiliateUrl(found.affiliateUrl);
+            setLastPriceVerifiedAt(
+              found.lastPriceVerifiedAt || new Date().toISOString().slice(0, 10),
+            );
+            setRetailerOffers(found.retailerOffers || []);
+            setModelUrl(found.modelUrl || '');
+            setStatus(found.status);
+            setIsFeatured(found.isFeatured);
+            setIsTrending(found.isTrending);
+            const existingImage = isValidPersistedImageUrl(found.mainImageUrl)
+              ? found.mainImageUrl
+              : '';
+            const existingThumb =
+              isValidPersistedImageUrl(found.mainThumbnailUrl) && found.mainThumbnailUrl
+                ? found.mainThumbnailUrl
+                : existingImage;
+            initialSavedImageUrlRef.current = existingImage || null;
+            replacedSavedImageRef.current = null;
+            setMainImageUrl(existingImage);
+            setMainThumbnailUrl(existingThumb);
+            clearLocalMainPreview();
+            setMainUploadStatus(existingImage ? 'uploaded' : 'idle');
+            setMainUploadError('');
+            setMainUploadProgress(0);
+            setGalleryImages(found.galleryImages || []);
+            setSpecifications(found.specifications || []);
+            setVariants(found.variants || []);
+          }
+        } else {
+          initialSavedImageUrlRef.current = null;
+          replacedSavedImageRef.current = null;
+        }
+      } finally {
+        if (active) {
+          setLoadingProduct(false);
         }
       }
     })();
-  }, [id, isEditing]);
+    return () => {
+      active = false;
+    };
+  }, [clearLocalMainPreview, id, isEditing]);
 
   const handleMainImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    setError('');
+
+    const validation = validateImageUploadFile(file);
+    if (!validation.valid) {
+      const msg = validation.error || 'Please choose a valid JPG, PNG, or WEBP image.';
+      clearLocalMainPreview();
+      setMainUploadStatus('error');
+      setMainUploadProgress(0);
+      setMainUploadError(msg);
+      setError(msg);
+      return;
+    }
+
+    const uploadId = ++latestMainUploadIdRef.current;
+    clearLocalMainPreview();
     const preview = URL.createObjectURL(file);
+    mainPreviewObjectUrlRef.current = preview;
     setMainPreviewLocal(preview);
+    setError('');
+    setMainUploadError('');
+    setMainUploadStatus('uploading');
+    setMainUploadProgress(5);
     setUploadingMain(true);
+
     try {
       const prevUrl = mainImageUrl;
-      const uploaded = await uploadProductImage(file, 'products');
-      setMainImageUrl(uploaded.url);
-      setMainThumbnailUrl(uploaded.thumbnailUrl);
-      if (prevUrl && prevUrl !== uploaded.url) {
-        await deleteUploadedImage(prevUrl);
+      const uploaded = await uploadProductImage(file, 'products', (pct) => {
+        if (latestMainUploadIdRef.current === uploadId) {
+          setMainUploadProgress(pct);
+        }
+      });
+
+      if (latestMainUploadIdRef.current !== uploadId) {
+        if (isValidPersistedImageUrl(uploaded.url)) {
+          void deleteUploadedImage(uploaded.url);
+        }
+        return;
+      }
+
+      if (!isValidPersistedImageUrl(uploaded.url)) {
+        throw new Error('Upload finished without a valid persistent image URL.');
+      }
+
+      const persistedUrl = uploaded.url.trim();
+      const persistedThumb = isValidPersistedImageUrl(uploaded.thumbnailUrl)
+        ? uploaded.thumbnailUrl.trim()
+        : persistedUrl;
+
+      setMainImageUrl(persistedUrl);
+      setMainThumbnailUrl(persistedThumb);
+      setMainUploadStatus('uploaded');
+      setMainUploadProgress(100);
+      setMainUploadError('');
+      clearLocalMainPreview();
+
+      if (prevUrl && prevUrl !== persistedUrl) {
+        if (prevUrl === initialSavedImageUrlRef.current) {
+          replacedSavedImageRef.current = prevUrl;
+        } else {
+          void deleteUploadedImage(prevUrl);
+        }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Main image upload failed.');
+      if (latestMainUploadIdRef.current !== uploadId) return;
+      const msg = err instanceof Error ? err.message : 'Main image upload failed.';
+      clearLocalMainPreview();
+      setMainUploadStatus('error');
+      setMainUploadProgress(0);
+      setMainUploadError(msg);
+      setError(msg);
     } finally {
-      setUploadingMain(false);
+      if (latestMainUploadIdRef.current === uploadId) {
+        setUploadingMain(false);
+      }
     }
   };
 
   const handleGalleryUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
+    e.target.value = '';
     if (files.length === 0) return;
+
+    for (const f of files) {
+      const check = validateImageUploadFile(f);
+      if (!check.valid) {
+        const msg = `${f.name}: ${check.error || 'Unsupported file.'}`;
+        setGalleryError(msg);
+        setError(msg);
+        return;
+      }
+    }
+
     setError('');
+    setGalleryError('');
     setUploadingGallery(true);
+    setGalleryUploadProgress(5);
     try {
       const uploadedList: ProductImageItem[] = [];
-      for (const f of files) {
-        const res = await uploadProductImage(f, 'product-gallery');
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        const res = await uploadProductImage(f, 'product-gallery', (pct) => {
+          const overall = Math.round(((i + pct / 100) / files.length) * 100);
+          setGalleryUploadProgress(overall);
+        });
+        if (!isValidPersistedImageUrl(res.url)) {
+          throw new Error(`Upload for ${f.name} did not return a valid image URL.`);
+        }
         uploadedList.push({
-          url: res.url,
-          thumbnailUrl: res.thumbnailUrl,
+          url: res.url.trim(),
+          thumbnailUrl: isValidPersistedImageUrl(res.thumbnailUrl)
+            ? res.thumbnailUrl.trim()
+            : res.url.trim(),
           alt: name || f.name,
         });
       }
       setGalleryImages((prev) => [...prev, ...uploadedList]);
+      setGalleryUploadProgress(100);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gallery upload failed.');
+      const msg = err instanceof Error ? err.message : 'Gallery upload failed.';
+      setGalleryError(msg);
+      setError(msg);
     } finally {
       setUploadingGallery(false);
     }
@@ -197,16 +351,28 @@ export function AdminProductFormPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError('');
+    if (loadingProduct) return;
+
+    if (uploadingMain || uploadingGallery) {
+      setError('Please wait for image upload to finish before saving.');
+      return;
+    }
 
     if (!name.trim()) {
       setError('Product name is required.');
       return;
     }
-    if (!mainImageUrl) {
-      setError('Please upload a main product photograph.');
+
+    if (!isValidPersistedImageUrl(mainImageUrl)) {
+      const msg = mainUploadError || 'Please upload a main product photograph.';
+      setMainUploadStatus('error');
+      setMainUploadError(msg);
+      setError(msg);
       return;
     }
+
+    setError('');
+
     const urlCheck = validateAffiliateUrl(affiliateUrl);
     if (!urlCheck.valid || !urlCheck.normalized) {
       setError(urlCheck.error || 'Invalid affiliate URL.');
@@ -245,6 +411,11 @@ export function AdminProductFormPage() {
       });
     }
 
+    const persistedMainImageUrl = mainImageUrl.trim();
+    const persistedMainThumbnailUrl = isValidPersistedImageUrl(mainThumbnailUrl)
+      ? mainThumbnailUrl.trim()
+      : persistedMainImageUrl;
+
     setSaving(true);
     try {
       await saveProduct(
@@ -263,9 +434,9 @@ export function AdminProductFormPage() {
           discountPercent: calculateDiscountPercent(curr, orig),
           rating: rating ? Number(rating) : undefined,
           reviewCount: reviewCount ? Number(reviewCount) : 0,
-          mainImageUrl,
-          mainThumbnailUrl: mainThumbnailUrl || mainImageUrl,
-          galleryImages,
+          mainImageUrl: persistedMainImageUrl,
+          mainThumbnailUrl: persistedMainThumbnailUrl,
+          galleryImages: galleryImages.filter((g) => isValidPersistedImageUrl(g.url)),
           specifications: specifications.filter((s) => s.label.trim() && s.value.trim()),
           variants: variants.filter((v) => v.name.trim() && v.options.length > 0),
           affiliateUrl: urlCheck.normalized,
@@ -279,6 +450,13 @@ export function AdminProductFormPage() {
         },
         id,
       );
+      if (
+        replacedSavedImageRef.current &&
+        replacedSavedImageRef.current !== persistedMainImageUrl
+      ) {
+        void deleteUploadedImage(replacedSavedImageRef.current);
+        replacedSavedImageRef.current = null;
+      }
       await refreshCatalog();
       navigate('/admin/products');
     } catch (err) {
@@ -697,61 +875,148 @@ export function AdminProductFormPage() {
             </h2>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              <div>
-                <label className="block text-xs text-[#5C5852] mb-2">
+              <div className="space-y-3">
+                <label className="block text-xs text-[#5C5852]">
                   Main Product Image (JPG, PNG, WEBP) *
                 </label>
-                <label className="flex items-center justify-center gap-2 px-4 py-3 rounded-lg bg-[#FAF8F5] border border-dashed border-black/25 hover:border-[#FF5532] cursor-pointer text-xs font-medium text-[#111111]">
-                  <Upload className="w-4 h-4 text-[#FF5532]" />
+                <label
+                  className={`flex items-center justify-center gap-2 px-4 py-3 rounded-lg bg-[#FAF8F5] border border-dashed text-xs font-medium text-[#111111] transition-colors ${
+                    uploadingMain
+                      ? 'border-[#FF5532] opacity-80 cursor-wait'
+                      : mainUploadStatus === 'error'
+                        ? 'border-rose-400 hover:border-rose-500 cursor-pointer'
+                        : 'border-black/25 hover:border-[#FF5532] cursor-pointer'
+                  }`}
+                >
+                  {uploadingMain ? (
+                    <Loader2 className="w-4 h-4 text-[#FF5532] animate-spin" />
+                  ) : (
+                    <Upload className="w-4 h-4 text-[#FF5532]" />
+                  )}
                   <span>
                     {uploadingMain
-                      ? 'Optimizing & uploading...'
-                      : mainImageUrl
+                      ? `Uploading image (${mainUploadProgress}%)...`
+                      : isValidPersistedImageUrl(mainImageUrl)
                         ? 'Replace Main Image'
                         : 'Upload Main Image'}
                   </span>
                   <input
                     type="file"
                     accept="image/jpeg,image/png,image/webp"
+                    disabled={uploadingMain}
                     onChange={handleMainImageSelect}
                     className="sr-only"
                   />
                 </label>
 
-                {(mainPreviewLocal || mainImageUrl) && (
-                  <div className="mt-3 aspect-[4/3] w-48 rounded-lg overflow-hidden border border-black/10 bg-[#EDE9E0]">
+                {uploadingMain && (
+                  <div className="space-y-1.5" role="status" aria-live="polite">
+                    <div className="h-1.5 w-full rounded-full bg-[#EDE9E0] overflow-hidden">
+                      <div
+                        className="h-full bg-[#FF5532] transition-all duration-200"
+                        style={{ width: `${Math.max(5, mainUploadProgress)}%` }}
+                      />
+                    </div>
+                    <p className="text-[11px] font-mono text-[#5C5852]">
+                      Optimizing and uploading to media storage ({mainUploadProgress}%)...
+                    </p>
+                  </div>
+                )}
+
+                {mainUploadStatus === 'error' && mainUploadError && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{mainUploadError}</span>
+                  </div>
+                )}
+
+                {!uploadingMain && isValidPersistedImageUrl(mainImageUrl) && (
+                  <div
+                    role="status"
+                    className="flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800"
+                  >
+                    <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                    <span className="truncate">
+                      {isEditing && initialSavedImageUrlRef.current === mainImageUrl
+                        ? 'Saved main product image preserved'
+                        : 'Image uploaded & ready to save'}
+                    </span>
+                  </div>
+                )}
+
+                {((uploadingMain && mainPreviewLocal) ||
+                  isValidPersistedImageUrl(mainImageUrl)) && (
+                  <div className="relative aspect-[4/3] w-52 rounded-lg overflow-hidden border border-black/10 bg-[#EDE9E0]">
                     <SafeImage
-                      src={mainImageUrl || mainPreviewLocal}
+                      src={
+                        uploadingMain && mainPreviewLocal
+                          ? mainPreviewLocal
+                          : mainImageUrl
+                      }
                       alt="Main product preview"
                       className="w-full h-full object-cover"
                     />
+                    {uploadingMain && (
+                      <div className="absolute inset-0 bg-black/45 flex flex-col items-center justify-center gap-1.5 text-white">
+                        <Loader2 className="w-5 h-5 animate-spin" />
+                        <span className="text-[11px] font-mono font-semibold">
+                          Uploading {mainUploadProgress}%
+                        </span>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
 
-              <div>
-                <label className="block text-xs text-[#5C5852] mb-2">
-                  Additional Gallery Images (Multiple)
+              <div className="space-y-3">
+                <label className="block text-xs text-[#5C5852]">
+                  Additional Gallery Images (Optional, Multiple)
                 </label>
-                <label className="flex items-center justify-center gap-2 px-4 py-3 rounded-lg bg-[#FAF8F5] border border-dashed border-black/25 hover:border-[#FF5532] cursor-pointer text-xs font-medium text-[#111111]">
-                  <Upload className="w-4 h-4 text-[#FF5532]" />
+                <label
+                  className={`flex items-center justify-center gap-2 px-4 py-3 rounded-lg bg-[#FAF8F5] border border-dashed text-xs font-medium text-[#111111] transition-colors ${
+                    uploadingGallery
+                      ? 'border-[#FF5532] opacity-80 cursor-wait'
+                      : 'border-black/25 hover:border-[#FF5532] cursor-pointer'
+                  }`}
+                >
+                  {uploadingGallery ? (
+                    <Loader2 className="w-4 h-4 text-[#FF5532] animate-spin" />
+                  ) : (
+                    <Upload className="w-4 h-4 text-[#FF5532]" />
+                  )}
                   <span>
-                    {uploadingGallery ? 'Uploading gallery...' : 'Upload Gallery Images'}
+                    {uploadingGallery
+                      ? `Uploading gallery (${galleryUploadProgress}%)...`
+                      : 'Upload Gallery Images'}
                   </span>
                   <input
                     type="file"
                     multiple
+                    disabled={uploadingGallery}
                     accept="image/jpeg,image/png,image/webp"
                     onChange={handleGalleryUpload}
                     className="sr-only"
                   />
                 </label>
 
+                {galleryError && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{galleryError}</span>
+                  </div>
+                )}
+
                 {galleryImages.length > 0 && (
-                  <div className="mt-3 flex flex-wrap gap-3">
+                  <div className="flex flex-wrap gap-3">
                     {galleryImages.map((img, idx) => (
                       <div
-                        key={img.url}
+                        key={`${img.url}-${idx}`}
                         className="relative w-24 h-20 rounded-lg overflow-hidden border border-black/10 bg-[#EDE9E0]"
                       >
                         <SafeImage
@@ -941,10 +1206,18 @@ export function AdminProductFormPage() {
               </button>
               <button
                 type="submit"
-                disabled={saving || uploadingMain || uploadingGallery}
+                disabled={loadingProduct || saving || uploadingMain || uploadingGallery}
                 className="px-6 py-2.5 rounded-lg bg-[#FF5532] hover:bg-[#E24322] text-xs font-semibold text-white disabled:opacity-50 transition-colors"
               >
-                {saving ? 'Saving...' : isEditing ? 'Save Changes' : 'Save Product'}
+                {loadingProduct
+                  ? 'Loading...'
+                  : saving
+                    ? 'Saving...'
+                    : uploadingMain || uploadingGallery
+                      ? 'Uploading image...'
+                      : isEditing
+                        ? 'Save Changes'
+                        : 'Save Product'}
               </button>
             </div>
           </div>
