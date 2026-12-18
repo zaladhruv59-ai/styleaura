@@ -19,7 +19,7 @@
         "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "email": { "type": "string", "format": "email", "maxLength": 200 },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "avatarUrl": { "type": "string", "maxLength": 600 },
+        "avatarUrl": { "type": "string", "maxLength": 1000 },
         "role": { "type": "string", "enum": ["customer", "admin"] },
         "isBlocked": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -145,7 +145,8 @@
         "productId": { "type": "string", "maxLength": 128 },
         "variantLabel": { "type": "string", "maxLength": 120 },
         "quantity": { "type": "number" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "productId", "quantity", "createdAt"]
     },

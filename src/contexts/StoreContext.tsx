@@ -44,6 +44,7 @@ import {
   buildDefaultLegalPages,
   DEFAULT_LEGAL_SETTINGS,
 } from '../utils/compliance';
+import { isFreshCacheTimestamp } from '../utils/firestorePagination';
 
 const GUEST_WISHLIST_KEY = 'aetheria_guest_wishlist_v1';
 const GUEST_CART_KEY = 'aetheria_guest_cart_v1';
@@ -51,6 +52,7 @@ const COMPARE_KEY = 'aetheria_compare_ids_v1';
 const USER_COLLECTIONS_KEY = 'styleaura_user_collections_v1';
 const CATALOG_CACHE_KEY = 'styleaura_catalog_cache_v1';
 const CATALOG_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const CATALOG_REVALIDATE_MS = 5 * 60 * 1000;
 
 interface CachedStorefrontPayload {
   cachedAt: number;
@@ -150,7 +152,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const { authReady, user } = useAuth();
   const [initialCache] = useState<CachedStorefrontPayload | null>(() => readCatalogCache());
   const [loading, setLoading] = useState<boolean>(() => !initialCache);
-  const [syncing, setSyncing] = useState<boolean>(true);
+  const [syncing, setSyncing] = useState<boolean>(() =>
+    !isFreshCacheTimestamp(initialCache?.cachedAt, Date.now(), CATALOG_REVALIDATE_MS),
+  );
   const [products, setProducts] = useState<Product[]>(() => initialCache?.products ?? []);
   const [categories, setCategories] = useState<Category[]>(() => initialCache?.categories ?? []);
   const [collections, setCollections] = useState<Collection[]>(() => initialCache?.collections ?? []);
@@ -220,8 +224,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (isFreshCacheTimestamp(initialCache?.cachedAt, Date.now(), CATALOG_REVALIDATE_MS)) {
+      setSyncing(false);
+      return;
+    }
     void refreshCatalog();
-  }, [refreshCatalog]);
+  }, [initialCache, refreshCatalog]);
 
   useEffect(() => {
     if (!authReady) return;

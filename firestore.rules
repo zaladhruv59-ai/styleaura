@@ -40,6 +40,12 @@ service cloud.firestore {
       return val is string && val.size() >= minLen && val.size() <= maxLen;
     }
 
+    function isValidOptionalUserAttribution(data) {
+      return !('userId' in data)
+        || data.userId == ''
+        || (isSignedIn() && data.userId == request.auth.uid && isValidId(data.userId));
+    }
+
     function isValidAdminRegistry(data) {
       return data.keys().hasAll(['uid', 'email', 'createdAt'])
         && data.keys().hasOnly(['uid', 'email', 'createdAt'])
@@ -165,12 +171,13 @@ service cloud.firestore {
 
     function isValidCartItem(data, uid) {
       return data.keys().hasAll(['userId', 'productId', 'quantity', 'createdAt'])
-        && data.keys().hasOnly(['userId', 'productId', 'variantLabel', 'quantity', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'productId', 'variantLabel', 'quantity', 'createdAt', 'updatedAt'])
         && data.userId == uid
         && isValidId(data.productId)
         && (!('variantLabel' in data) || isValidString(data.variantLabel, 0, 120))
         && data.quantity is number && data.quantity >= 1 && data.quantity <= 20
-        && data.createdAt is timestamp;
+        && data.createdAt is timestamp
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
     function isValidReview(data) {
@@ -191,7 +198,7 @@ service cloud.firestore {
         && isValidId(data.productId)
         && (!('categorySlug' in data) || isValidString(data.categorySlug, 0, 120))
         && data.platform in ['Meesho', 'Amazon', 'Flipkart']
-        && (!('userId' in data) || isValidString(data.userId, 0, 128))
+        && isValidOptionalUserAttribution(data)
         && data.createdAt is timestamp;
     }
 
@@ -202,7 +209,7 @@ service cloud.firestore {
         && data.platform in ['Meesho', 'Amazon', 'Flipkart']
         && isValidString(data.affiliateUrl, 8, 1500)
         && (!('campaign' in data) || isValidString(data.campaign, 0, 120))
-        && (!('userId' in data) || isValidString(data.userId, 0, 128))
+        && isValidOptionalUserAttribution(data)
         && data.createdAt is timestamp;
     }
 
@@ -431,7 +438,7 @@ service cloud.firestore {
 
     match /profiles/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
-      allow list: if isAdmin();
+      allow list: if (isSignedIn() && existing().uid == request.auth.uid) || isAdmin();
       allow create: if isValidId(uid)
         && isOwner(uid)
         && isValidProfile(incoming())
@@ -455,8 +462,13 @@ service cloud.firestore {
       allow delete: if isValidId(uid) && (isOwner(uid) || isAdmin());
 
       match /style_collections/{collectionId} {
-        allow get: if isValidId(uid) && isValidId(collectionId) && isOwner(uid);
-        allow list: if isValidId(uid) && isOwner(uid);
+        allow get: if isValidId(uid)
+          && isValidId(collectionId)
+          && isOwner(uid)
+          && existing().userId == request.auth.uid;
+        allow list: if isValidId(uid)
+          && isOwner(uid)
+          && existing().userId == request.auth.uid;
         allow create: if isValidId(uid)
           && isValidId(collectionId)
           && isOwner(uid)
@@ -467,13 +479,17 @@ service cloud.firestore {
         allow update: if isValidId(uid)
           && isValidId(collectionId)
           && isOwner(uid)
+          && existing().userId == request.auth.uid
           && isValidStyleCollection(incoming(), uid)
           && incoming().id == existing().id
           && incoming().userId == existing().userId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'productIds', 'updatedAt']);
-        allow delete: if isValidId(uid) && isValidId(collectionId) && isOwner(uid);
+        allow delete: if isValidId(uid)
+          && isValidId(collectionId)
+          && isOwner(uid)
+          && existing().userId == request.auth.uid;
       }
     }
 
@@ -542,35 +558,54 @@ service cloud.firestore {
     }
 
     match /wishlists/{uid}/items/{productId} {
-      allow get: if isValidId(uid) && isValidId(productId) && isOwner(uid);
-      allow list: if isValidId(uid) && isOwner(uid);
+      allow get: if isValidId(uid)
+        && isValidId(productId)
+        && isOwner(uid)
+        && existing().userId == request.auth.uid;
+      allow list: if isValidId(uid)
+        && isOwner(uid)
+        && existing().userId == request.auth.uid;
       allow create: if isValidId(uid)
         && isValidId(productId)
         && isOwner(uid)
         && isValidWishlistItem(incoming(), uid, productId)
         && incoming().createdAt == request.time
         && exists(/databases/$(database)/documents/products/$(productId));
-      allow delete: if isValidId(uid) && isValidId(productId) && isOwner(uid);
+      allow delete: if isValidId(uid)
+        && isValidId(productId)
+        && isOwner(uid)
+        && existing().userId == request.auth.uid;
     }
 
     match /carts/{uid}/items/{itemId} {
-      allow get: if isValidId(uid) && isValidId(itemId) && isOwner(uid);
-      allow list: if isValidId(uid) && isOwner(uid);
+      allow get: if isValidId(uid)
+        && isValidId(itemId)
+        && isOwner(uid)
+        && existing().userId == request.auth.uid;
+      allow list: if isValidId(uid)
+        && isOwner(uid)
+        && existing().userId == request.auth.uid;
       allow create: if isValidId(uid)
         && isValidId(itemId)
         && isOwner(uid)
         && isValidCartItem(incoming(), uid)
         && incoming().createdAt == request.time
+        && (!('updatedAt' in incoming()) || incoming().updatedAt == request.time)
         && exists(/databases/$(database)/documents/products/$(incoming().productId));
       allow update: if isValidId(uid)
         && isValidId(itemId)
         && isOwner(uid)
+        && existing().userId == request.auth.uid
         && isValidCartItem(incoming(), uid)
         && incoming().userId == existing().userId
         && incoming().productId == existing().productId
         && incoming().createdAt == existing().createdAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'variantLabel']);
-      allow delete: if isValidId(uid) && isValidId(itemId) && isOwner(uid);
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'variantLabel', 'updatedAt']);
+      allow delete: if isValidId(uid)
+        && isValidId(itemId)
+        && isOwner(uid)
+        && existing().userId == request.auth.uid;
     }
 
     match /reviews/{reviewId} {
@@ -657,7 +692,8 @@ service cloud.firestore {
     }
 
     match /grievance_reports/{reportId} {
-      allow get, list: if isAdmin();
+      allow get: if isValidId(reportId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
+      allow list: if (isSignedIn() && existing().userId == request.auth.uid) || isAdmin();
       allow create: if isValidId(reportId)
         && isValidGrievanceReport(incoming())
         && incoming().status == 'open'

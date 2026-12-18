@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { ShieldAlert, ShieldCheck } from 'lucide-react';
 import {
-  fetchAllProfiles,
+  fetchProfilesPage,
+  type FirestoreCursor,
   toggleUserBlocked,
 } from '../../services/firestoreService';
 import type { UserProfile } from '../../types';
@@ -11,15 +12,33 @@ import { AdminLayout } from './AdminLayout';
 export function AdminUsersPage() {
   const [profiles, setProfiles] = useState<UserProfile[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [cursor, setCursor] = useState<FirestoreCursor>(null);
+  const [hasMore, setHasMore] = useState(false);
   const [updatingUid, setUpdatingUid] = useState<string | null>(null);
 
   const load = async () => {
     setLoading(true);
     try {
-      const list = await fetchAllProfiles();
-      setProfiles(list);
+      const page = await fetchProfilesPage(25, null);
+      setProfiles(page.items);
+      setCursor(page.nextCursor);
+      setHasMore(page.hasMore);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleLoadMore = async () => {
+    if (!hasMore || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await fetchProfilesPage(25, cursor);
+      setProfiles((prev) => [...prev, ...page.items]);
+      setCursor(page.nextCursor);
+      setHasMore(page.hasMore);
+    } finally {
+      setLoadingMore(false);
     }
   };
 
@@ -29,9 +48,12 @@ export function AdminUsersPage() {
 
   const handleToggleBlock = async (profile: UserProfile) => {
     setUpdatingUid(profile.uid);
+    const nextBlocked = !profile.isBlocked;
     try {
-      await toggleUserBlocked(profile.uid, !profile.isBlocked, profile.email);
-      await load();
+      await toggleUserBlocked(profile.uid, nextBlocked, profile.email);
+      setProfiles((prev) =>
+        prev.map((item) => (item.uid === profile.uid ? { ...item, isBlocked: nextBlocked } : item)),
+      );
     } finally {
       setUpdatingUid(null);
     }
@@ -121,6 +143,19 @@ export function AdminUsersPage() {
             </table>
           )}
         </div>
+
+        {hasMore && !loading && (
+          <div className="flex justify-center">
+            <button
+              type="button"
+              disabled={loadingMore}
+              onClick={() => void handleLoadMore()}
+              className="px-5 py-2.5 rounded-lg bg-white hover:bg-[#F3F0EA] border border-black/10 text-xs font-semibold text-[#111111] transition-colors disabled:opacity-60"
+            >
+              {loadingMore ? 'Loading more...' : 'Load More Users'}
+            </button>
+          </div>
+        )}
       </div>
     </AdminLayout>
   );

@@ -24,7 +24,8 @@ import { useAuth } from '../contexts/AuthContext';
 import { useStore } from '../contexts/StoreContext';
 import {
   fetchProductBySlug,
-  fetchProductReviews,
+  fetchProductReviewsPage,
+  type FirestoreCursor,
   recordAffiliateClick,
   recordProductClick,
   submitProductReview,
@@ -75,6 +76,9 @@ export function ProductDetailPage() {
   const [viewMode, setViewMode] = useState<'photos' | 'glb'>('photos');
   const [selectedVariants, setSelectedVariants] = useState<Record<string, string>>({});
   const [reviews, setReviews] = useState<Review[]>([]);
+  const [reviewsCursor, setReviewsCursor] = useState<FirestoreCursor>(null);
+  const [hasMoreReviews, setHasMoreReviews] = useState(false);
+  const [loadingMoreReviews, setLoadingMoreReviews] = useState(false);
   const [reviewRating, setReviewRating] = useState(5);
   const [reviewComment, setReviewComment] = useState('');
   const [reviewNotice, setReviewNotice] = useState('');
@@ -108,8 +112,12 @@ export function ProductDetailPage() {
         }
         setSelectedVariants(defaults);
         void recordProductClick(loaded, legalSettings.analyticsConsentRequired);
-        const revs = await fetchProductReviews(loaded.id);
-        if (!cancelled) setReviews(revs);
+        const revPage = await fetchProductReviewsPage(loaded.id, 10, null);
+        if (!cancelled) {
+          setReviews(revPage.items);
+          setReviewsCursor(revPage.nextCursor);
+          setHasMoreReviews(revPage.hasMore);
+        }
       }
     })();
 
@@ -207,10 +215,25 @@ export function ProductDetailPage() {
       await submitProductReview(product.id, reviewRating, reviewComment);
       setReviewComment('');
       setReviewNotice('Impression published.');
-      const next = await fetchProductReviews(product.id);
-      setReviews(next);
+      const next = await fetchProductReviewsPage(product.id, 10, null);
+      setReviews(next.items);
+      setReviewsCursor(next.nextCursor);
+      setHasMoreReviews(next.hasMore);
     } catch (err) {
       setReviewNotice(err instanceof Error ? err.message : 'Unable to post impression.');
+    }
+  };
+
+  const handleLoadMoreReviews = async () => {
+    if (!hasMoreReviews || loadingMoreReviews) return;
+    setLoadingMoreReviews(true);
+    try {
+      const next = await fetchProductReviewsPage(product.id, 10, reviewsCursor);
+      setReviews((prev) => [...prev, ...next.items]);
+      setReviewsCursor(next.nextCursor);
+      setHasMoreReviews(next.hasMore);
+    } finally {
+      setLoadingMoreReviews(false);
     }
   };
 
@@ -714,6 +737,19 @@ export function ProductDetailPage() {
                 <p className="text-sm text-[#3B3834]">{rev.comment}</p>
               </div>
             ))}
+          </div>
+        )}
+
+        {hasMoreReviews && (
+          <div>
+            <button
+              type="button"
+              disabled={loadingMoreReviews}
+              onClick={() => void handleLoadMoreReviews()}
+              className="px-4 py-2 rounded-lg bg-[#F3F0EA] hover:bg-[#E7E2D8] text-xs font-semibold text-[#111111] transition-colors disabled:opacity-60"
+            >
+              {loadingMoreReviews ? 'Loading impressions...' : 'Load more impressions'}
+            </button>
           </div>
         )}
       </section>

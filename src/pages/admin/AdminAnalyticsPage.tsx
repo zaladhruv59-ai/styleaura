@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   fetchAdminProducts,
   fetchAffiliatePartners,
-  fetchAnalyticsData,
+  fetchClickAnalyticsData,
 } from '../../services/firestoreService';
 import type {
   AffiliateClickEvent,
@@ -62,7 +62,7 @@ export function AdminAnalyticsPage() {
       setLoading(true);
       try {
         const [analytics, prods, partnerList] = await Promise.all([
-          fetchAnalyticsData(),
+          fetchClickAnalyticsData(250),
           fetchAdminProducts(),
           fetchAffiliatePartners(),
         ]);

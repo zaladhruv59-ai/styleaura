@@ -5,8 +5,9 @@ import { SafeImage } from '../../components/ui/SafeImage';
 import { useStore } from '../../contexts/StoreContext';
 import {
   deleteProductById,
-  fetchAdminProducts,
-  saveProduct,
+  fetchAdminProductsPage,
+  type FirestoreCursor,
+  updateProductStatus,
 } from '../../services/firestoreService';
 import { deleteUploadedImage } from '../../services/mediaService';
 import type { Product } from '../../types';
@@ -17,18 +18,39 @@ export function AdminProductsPage() {
   const { refreshCatalog } = useStore();
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [cursor, setCursor] = useState<FirestoreCursor>(null);
+  const [hasMore, setHasMore] = useState(false);
   const [search, setSearch] = useState('');
   const [error, setError] = useState('');
 
   const load = async () => {
     setLoading(true);
+    setError('');
     try {
-      const list = await fetchAdminProducts();
-      setProducts(list);
+      const page = await fetchAdminProductsPage(25, null);
+      setProducts(page.items);
+      setCursor(page.nextCursor);
+      setHasMore(page.hasMore);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load products.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleLoadMore = async () => {
+    if (!hasMore || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await fetchAdminProductsPage(25, cursor);
+      setProducts((prev) => [...prev, ...page.items]);
+      setCursor(page.nextCursor);
+      setHasMore(page.hasMore);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load more products.');
+    } finally {
+      setLoadingMore(false);
     }
   };
 
@@ -38,8 +60,11 @@ export function AdminProductsPage() {
 
   const handleToggleStatus = async (product: Product) => {
     const nextStatus = product.status === 'published' ? 'draft' : 'published';
-    await saveProduct({ ...product, status: nextStatus }, product.id);
-    await Promise.all([load(), refreshCatalog()]);
+    await updateProductStatus(product.id, product.name, nextStatus);
+    setProducts((prev) =>
+      prev.map((item) => (item.id === product.id ? { ...item, status: nextStatus } : item)),
+    );
+    await refreshCatalog();
   };
 
   const handleDelete = async (product: Product) => {
@@ -50,7 +75,8 @@ export function AdminProductsPage() {
     for (const img of product.galleryImages ?? []) {
       if (img.url) await deleteUploadedImage(img.url);
     }
-    await Promise.all([load(), refreshCatalog()]);
+    setProducts((prev) => prev.filter((item) => item.id !== product.id));
+    await refreshCatalog();
   };
 
   const filtered = products.filter((p) => {
@@ -202,6 +228,19 @@ export function AdminProductsPage() {
             </div>
           )}
         </div>
+
+        {hasMore && !loading && (
+          <div className="flex justify-center">
+            <button
+              type="button"
+              disabled={loadingMore}
+              onClick={() => void handleLoadMore()}
+              className="px-5 py-2.5 rounded-lg bg-white hover:bg-[#F3F0EA] border border-black/10 text-xs font-semibold text-[#111111] transition-colors disabled:opacity-60"
+            >
+              {loadingMore ? 'Loading more...' : 'Load More Products'}
+            </button>
+          </div>
+        )}
       </div>
     </AdminLayout>
   );

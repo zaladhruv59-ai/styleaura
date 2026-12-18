@@ -18,8 +18,8 @@ import {
   buildFullSiteSnapshot,
   createSystemBackup,
   deleteSystemBackup,
+  fetchAdminActivityLogsPage,
   fetchAdminsRegistry,
-  fetchAnalyticsData,
   fetchSystemBackups,
   removeAdminRegistryEntry,
   restoreSnapshotToFirestore,
@@ -91,14 +91,14 @@ export function AdminSecurityPage() {
   const loadSecurityState = useCallback(async () => {
     setLoading(true);
     try {
-      const [adminRows, backupRows, analytics] = await Promise.all([
+      const [adminRows, backupRows, logPage] = await Promise.all([
         fetchAdminsRegistry(),
         fetchSystemBackups(),
-        fetchAnalyticsData(),
+        fetchAdminActivityLogsPage(30, null),
       ]);
       setAdmins(adminRows);
       setBackups(backupRows);
-      setAuditLogs(analytics.activityLogs);
+      setAuditLogs(logPage.items);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Unable to load security state.');
     } finally {

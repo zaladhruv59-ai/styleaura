@@ -16,11 +16,12 @@ import {
   deleteGrievanceReport,
   deleteIpReport,
   fetchAffiliatePartners,
-  fetchGrievanceReports,
-  fetchIpReports,
+  fetchGrievanceReportsPage,
+  fetchIpReportsPage,
   fetchLegalPages,
   fetchLegalSettings,
-  fetchPolicyChangeLogs,
+  fetchPolicyChangeLogsPage,
+  type FirestoreCursor,
   saveAffiliatePartner,
   saveLegalPage,
   saveLegalSettings,
@@ -67,8 +68,19 @@ export function AdminLegalPage() {
     buildDefaultAffiliatePartners(),
   );
   const [policyLogs, setPolicyLogs] = useState<PolicyChangeLog[]>([]);
+  const [policyLogsCursor, setPolicyLogsCursor] = useState<FirestoreCursor>(null);
+  const [hasMorePolicyLogs, setHasMorePolicyLogs] = useState(false);
+  const [loadingMorePolicyLogs, setLoadingMorePolicyLogs] = useState(false);
+
   const [grievances, setGrievances] = useState<GrievanceReport[]>([]);
+  const [grievancesCursor, setGrievancesCursor] = useState<FirestoreCursor>(null);
+  const [hasMoreGrievances, setHasMoreGrievances] = useState(false);
+  const [loadingMoreGrievances, setLoadingMoreGrievances] = useState(false);
+
   const [ipReports, setIpReports] = useState<IpInfringementReport[]>([]);
+  const [ipReportsCursor, setIpReportsCursor] = useState<FirestoreCursor>(null);
+  const [hasMoreIpReports, setHasMoreIpReports] = useState(false);
+  const [loadingMoreIpReports, setLoadingMoreIpReports] = useState(false);
 
   // Legal Page Editor State
   const [selectedPageId, setSelectedPageId] = useState<string>('affiliate-disclosure');
@@ -87,30 +99,40 @@ export function AdminLegalPage() {
   const loadAll = async () => {
     setLoading(true);
     setError('');
+    const emptyPage = { items: [], nextCursor: null as FirestoreCursor, hasMore: false };
     try {
-      const [cfg, pages, partList, logs, grvs, ips] = await Promise.all([
+      const [cfg, pages, partList, logsPage, grvsPage, ipsPage] = await Promise.all([
         fetchLegalSettings(),
         fetchLegalPages(true),
         fetchAffiliatePartners(),
-        fetchPolicyChangeLogs().catch(() => [] as PolicyChangeLog[]),
-        fetchGrievanceReports().catch(() => [] as GrievanceReport[]),
-        fetchIpReports().catch(() => [] as IpInfringementReport[]),
+        fetchPolicyChangeLogsPage(25, null).catch(() => emptyPage as { items: PolicyChangeLog[]; nextCursor: FirestoreCursor; hasMore: boolean }),
+        fetchGrievanceReportsPage(25, null).catch(() => emptyPage as { items: GrievanceReport[]; nextCursor: FirestoreCursor; hasMore: boolean }),
+        fetchIpReportsPage(25, null).catch(() => emptyPage as { items: IpInfringementReport[]; nextCursor: FirestoreCursor; hasMore: boolean }),
       ]);
       setLegalSettings(cfg);
       setLegalPages(pages);
       setPartners(partList);
-      setPolicyLogs(logs);
-      setGrievances(grvs);
-      setIpReports(ips);
+
+      setPolicyLogs(logsPage.items);
+      setPolicyLogsCursor(logsPage.nextCursor);
+      setHasMorePolicyLogs(logsPage.hasMore);
+
+      setGrievances(grvsPage.items);
+      setGrievancesCursor(grvsPage.nextCursor);
+      setHasMoreGrievances(grvsPage.hasMore);
+
+      setIpReports(ipsPage.items);
+      setIpReportsCursor(ipsPage.nextCursor);
+      setHasMoreIpReports(ipsPage.hasMore);
 
       const gMap: Record<string, { status: GrievanceStatus; note: string }> = {};
-      for (const g of grvs) {
+      for (const g of grvsPage.items) {
         gMap[g.id] = { status: g.status, note: g.adminResponseNote || '' };
       }
       setGrievanceDrafts(gMap);
 
       const ipMap: Record<string, { status: IpReportStatus; note: string }> = {};
-      for (const item of ips) {
+      for (const item of ipsPage.items) {
         ipMap[item.id] = { status: item.status, note: item.adminResolutionNote || '' };
       }
       setIpDrafts(ipMap);
@@ -118,6 +140,59 @@ export function AdminLegalPage() {
       setError(err instanceof Error ? err.message : 'Unable to load legal records.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleLoadMorePolicyLogs = async () => {
+    if (!hasMorePolicyLogs || loadingMorePolicyLogs) return;
+    setLoadingMorePolicyLogs(true);
+    try {
+      const page = await fetchPolicyChangeLogsPage(25, policyLogsCursor);
+      setPolicyLogs((prev) => [...prev, ...page.items]);
+      setPolicyLogsCursor(page.nextCursor);
+      setHasMorePolicyLogs(page.hasMore);
+    } finally {
+      setLoadingMorePolicyLogs(false);
+    }
+  };
+
+  const handleLoadMoreGrievances = async () => {
+    if (!hasMoreGrievances || loadingMoreGrievances) return;
+    setLoadingMoreGrievances(true);
+    try {
+      const page = await fetchGrievanceReportsPage(25, grievancesCursor);
+      setGrievances((prev) => [...prev, ...page.items]);
+      setGrievancesCursor(page.nextCursor);
+      setHasMoreGrievances(page.hasMore);
+      setGrievanceDrafts((prev) => {
+        const next = { ...prev };
+        for (const g of page.items) {
+          if (!next[g.id]) next[g.id] = { status: g.status, note: g.adminResponseNote || '' };
+        }
+        return next;
+      });
+    } finally {
+      setLoadingMoreGrievances(false);
+    }
+  };
+
+  const handleLoadMoreIpReports = async () => {
+    if (!hasMoreIpReports || loadingMoreIpReports) return;
+    setLoadingMoreIpReports(true);
+    try {
+      const page = await fetchIpReportsPage(25, ipReportsCursor);
+      setIpReports((prev) => [...prev, ...page.items]);
+      setIpReportsCursor(page.nextCursor);
+      setHasMoreIpReports(page.hasMore);
+      setIpDrafts((prev) => {
+        const next = { ...prev };
+        for (const item of page.items) {
+          if (!next[item.id]) next[item.id] = { status: item.status, note: item.adminResolutionNote || '' };
+        }
+        return next;
+      });
+    } finally {
+      setLoadingMoreIpReports(false);
     }
   };
 
@@ -719,7 +794,7 @@ export function AdminLegalPage() {
                   </h3>
                 </div>
                 <div className="divide-y divide-black/10 text-xs">
-                  {policyLogs.slice(0, 15).map((log) => (
+                  {policyLogs.map((log) => (
                     <div key={log.id} className="py-2.5 flex flex-wrap justify-between gap-2">
                       <div>
                         <span className="font-semibold text-[#111111]">{log.pageTitle}</span>{' '}
@@ -730,6 +805,18 @@ export function AdminLegalPage() {
                     </div>
                   ))}
                 </div>
+                {hasMorePolicyLogs && (
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      disabled={loadingMorePolicyLogs}
+                      onClick={() => void handleLoadMorePolicyLogs()}
+                      className="px-4 py-2 rounded-lg bg-[#F3F0EA] hover:bg-[#E7E2D8] text-xs font-semibold text-[#111111] transition-colors disabled:opacity-60"
+                    >
+                      {loadingMorePolicyLogs ? 'Loading...' : 'Load More Revisions'}
+                    </button>
+                  </div>
+                )}
               </section>
             )}
           </div>
@@ -1016,6 +1103,18 @@ export function AdminLegalPage() {
                 );
               })
             )}
+            {hasMoreGrievances && (
+              <div className="flex justify-center pt-2">
+                <button
+                  type="button"
+                  disabled={loadingMoreGrievances}
+                  onClick={() => void handleLoadMoreGrievances()}
+                  className="px-5 py-2.5 rounded-lg bg-white hover:bg-[#F3F0EA] border border-black/10 text-xs font-semibold text-[#111111] transition-colors disabled:opacity-60"
+                >
+                  {loadingMoreGrievances ? 'Loading...' : 'Load More Grievances'}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -1119,6 +1218,18 @@ export function AdminLegalPage() {
                   </div>
                 );
               })
+            )}
+            {hasMoreIpReports && (
+              <div className="flex justify-center pt-2">
+                <button
+                  type="button"
+                  disabled={loadingMoreIpReports}
+                  onClick={() => void handleLoadMoreIpReports()}
+                  className="px-5 py-2.5 rounded-lg bg-white hover:bg-[#F3F0EA] border border-black/10 text-xs font-semibold text-[#111111] transition-colors disabled:opacity-60"
+                >
+                  {loadingMoreIpReports ? 'Loading...' : 'Load More IP Reports'}
+                </button>
+              </div>
             )}
           </div>
         )}

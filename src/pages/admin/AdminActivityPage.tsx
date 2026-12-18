@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react';
-import { fetchAnalyticsData } from '../../services/firestoreService';
+import {
+  fetchAdminActivityLogsPage,
+  type FirestoreCursor,
+} from '../../services/firestoreService';
 import type { AdminActivityLog } from '../../types';
 import { getTimestampMillis } from '../../utils/catalog';
 import { AdminLayout } from './AdminLayout';
@@ -7,21 +10,36 @@ import { AdminLayout } from './AdminLayout';
 export function AdminActivityPage() {
   const [logs, setLogs] = useState<AdminActivityLog[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [cursor, setCursor] = useState<FirestoreCursor>(null);
+  const [hasMore, setHasMore] = useState(false);
 
   useEffect(() => {
     void (async () => {
       setLoading(true);
       try {
-        const res = await fetchAnalyticsData();
-        const sorted = [...res.activityLogs].sort(
-          (a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt),
-        );
-        setLogs(sorted);
+        const page = await fetchAdminActivityLogsPage(25, null);
+        setLogs(page.items);
+        setCursor(page.nextCursor);
+        setHasMore(page.hasMore);
       } finally {
         setLoading(false);
       }
     })();
   }, []);
+
+  const handleLoadMore = async () => {
+    if (!hasMore || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await fetchAdminActivityLogsPage(25, cursor);
+      setLogs((prev) => [...prev, ...page.items]);
+      setCursor(page.nextCursor);
+      setHasMore(page.hasMore);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   return (
     <AdminLayout>
@@ -66,6 +84,19 @@ export function AdminActivityPage() {
             })
           )}
         </div>
+
+        {hasMore && !loading && (
+          <div className="flex justify-center">
+            <button
+              type="button"
+              disabled={loadingMore}
+              onClick={() => void handleLoadMore()}
+              className="px-5 py-2.5 rounded-lg bg-white hover:bg-[#F3F0EA] border border-black/10 text-xs font-semibold text-[#111111] transition-colors disabled:opacity-60"
+            >
+              {loadingMore ? 'Loading more...' : 'Load More Activity'}
+            </button>
+          </div>
+        )}
       </div>
     </AdminLayout>
   );

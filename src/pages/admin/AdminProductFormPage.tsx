@@ -4,8 +4,8 @@ import { Eye, Plus, Trash2, Upload, Wand2 } from 'lucide-react';
 import { SafeImage } from '../../components/ui/SafeImage';
 import { useStore } from '../../contexts/StoreContext';
 import {
-  fetchAdminProducts,
   fetchCategories,
+  fetchProductById,
   saveProduct,
 } from '../../services/firestoreService';
 import {
@@ -80,8 +80,7 @@ export function AdminProductFormPage() {
       }
 
       if (id) {
-        const all = await fetchAdminProducts();
-        const found = all.find((p) => p.id === id);
+        const found = await fetchProductById(id);
         if (found) {
           setName(found.name);
           setSlug(found.slug);

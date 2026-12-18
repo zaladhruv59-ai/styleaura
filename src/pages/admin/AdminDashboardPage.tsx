@@ -3,10 +3,7 @@ import { Link } from 'react-router-dom';
 import { Database, Plus } from 'lucide-react';
 import { useStore } from '../../contexts/StoreContext';
 import {
-  fetchAdminProducts,
-  fetchAllProfiles,
-  fetchAnalyticsData,
-  fetchCategories,
+  fetchAdminDashboardOverview,
   seedInitialCatalogIfEmpty,
 } from '../../services/firestoreService';
 import type { AdminActivityLog, Product } from '../../types';
@@ -32,38 +29,10 @@ export function AdminDashboardPage() {
   const loadOverview = async () => {
     setLoading(true);
     try {
-      const [prods, cats, profiles, analytics] = await Promise.all([
-        fetchAdminProducts(),
-        fetchCategories(true),
-        fetchAllProfiles().catch(() => []),
-        fetchAnalyticsData().catch(() => ({
-          productClicks: [],
-          affiliateClicks: [],
-          activityLogs: [],
-        })),
-      ]);
-
-      const published = prods.filter((p) => p.status === 'published').length;
-      const drafts = prods.filter((p) => p.status === 'draft').length;
-
-      setStats({
-        totalProducts: prods.length,
-        publishedProducts: published,
-        draftProducts: drafts,
-        totalCategories: cats.length,
-        totalUsers: profiles.length,
-        productClicks: analytics.productClicks.length,
-        affiliateClicks: analytics.affiliateClicks.length,
-      });
-
-      const sorted = [...prods].sort(
-        (a, b) =>
-          (b.affiliateClickCount ?? 0) +
-          (b.clickCount ?? 0) -
-          ((a.affiliateClickCount ?? 0) + (a.clickCount ?? 0)),
-      );
-      setTopProducts(sorted.slice(0, 5));
-      setRecentLogs(analytics.activityLogs.slice(0, 6));
+      const overview = await fetchAdminDashboardOverview();
+      setStats(overview.stats);
+      setTopProducts(overview.topProducts);
+      setRecentLogs(overview.recentLogs);
     } finally {
       setLoading(false);
     }
