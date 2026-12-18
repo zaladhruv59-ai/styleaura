@@ -1,0 +1,138 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildComparisonMatrix,
+  calculateDiscountPercent,
+  filterAndSortProducts,
+  slugify,
+  validateAffiliateUrl,
+  validateImageUploadFile,
+  validateSafeHref,
+} from './catalog';
+import type { Product } from '../types';
+
+const SAMPLE_PRODUCTS: Product[] = [
+  {
+    id: 'p1',
+    name: 'Aether ANC Headphones',
+    slug: 'aether-anc-headphones',
+    description: 'Active noise cancelling titanium wireless headphones.',
+    categoryId: 'cat-electronics',
+    categorySlug: 'electronics',
+    categoryName: 'Electronics',
+    brand: 'Aether',
+    platform: 'Amazon',
+    currentPrice: 8999,
+    originalPrice: 12999,
+    rating: 4.8,
+    reviewCount: 412,
+    mainImageUrl: '/src/assets/images/sample1.jpg',
+    affiliateUrl: 'https://www.amazon.in/dp/B000000001?tag=aetheria-21',
+    status: 'published',
+    isFeatured: true,
+    isTrending: true,
+    clickCount: 250,
+    affiliateClickCount: 64,
+    specifications: [
+      { label: 'Battery Life', value: '45 hours' },
+      { label: 'Driver', value: '40mm Titanium' },
+    ],
+    variants: [{ name: 'Finish', options: ['Obsidian', 'Silver'] }],
+  },
+  {
+    id: 'p2',
+    name: 'Monolith Chrono Watch',
+    slug: 'monolith-chrono-watch',
+    description: 'Sapphire crystal steel chronograph.',
+    categoryId: 'cat-accessories',
+    categorySlug: 'accessories',
+    categoryName: 'Accessories',
+    brand: 'Horologium',
+    platform: 'Flipkart',
+    currentPrice: 4499,
+    originalPrice: 5999,
+    rating: 4.5,
+    reviewCount: 180,
+    mainImageUrl: '/src/assets/images/sample2.jpg',
+    affiliateUrl: 'https://www.flipkart.com/watch/p/itm123?affid=aetheria',
+    status: 'published',
+    isFeatured: false,
+    isTrending: true,
+    clickCount: 190,
+    affiliateClickCount: 40,
+    specifications: [{ label: 'Battery Life', value: 'Automatic' }],
+  },
+  {
+    id: 'p3',
+    name: 'Smoked Violet Serum',
+    slug: 'smoked-violet-serum',
+    description: 'Botanical barrier repair serum.',
+    categoryId: 'cat-beauty',
+    categorySlug: 'beauty-and-personal-care',
+    categoryName: 'Beauty & Personal Care',
+    brand: 'Velora',
+    platform: 'Meesho',
+    currentPrice: 449,
+    rating: 4.2,
+    reviewCount: 95,
+    mainImageUrl: '/src/assets/images/sample3.jpg',
+    affiliateUrl: 'https://www.meesho.com/serum/p/abc99',
+    status: 'published',
+    isFeatured: false,
+    isTrending: false,
+    clickCount: 110,
+    affiliateClickCount: 19,
+  },
+];
+
+test('slugify generates clean URL slugs', () => {
+  assert.equal(slugify("Women's Fashion & Silk Blazer!"), 'womens-fashion-silk-blazer');
+  assert.equal(slugify('  Chronograph   Watch 2026 '), 'chronograph-watch-2026');
+});
+
+test('calculateDiscountPercent computes discounts accurately', () => {
+  assert.equal(calculateDiscountPercent(750, 1000), 25);
+  assert.equal(calculateDiscountPercent(1000, 900), 0);
+  assert.equal(calculateDiscountPercent(500, undefined), 0);
+});
+
+test('validateAffiliateUrl rejects javascript/localhost and normalizes https', () => {
+  assert.equal(validateAffiliateUrl('javascript:alert(1)').valid, false);
+  assert.equal(validateAffiliateUrl('http://localhost:3000/test').valid, false);
+  const ok = validateAffiliateUrl('https://www.amazon.in/dp/B012345678?tag=test-21');
+  assert.equal(ok.valid, true);
+  assert.equal(validateSafeHref('javascript:evil()'), '#');
+  assert.equal(validateSafeHref('/categories/electronics'), '/categories/electronics');
+});
+
+test('validateImageUploadFile enforces format and size bounds', () => {
+  assert.equal(validateImageUploadFile({ type: 'image/webp', size: 102400 }).valid, true);
+  assert.equal(validateImageUploadFile({ type: 'image/svg+xml', size: 1024 }).valid, false);
+  assert.equal(validateImageUploadFile({ type: 'image/png', size: 9 * 1024 * 1024 }).valid, false);
+});
+
+test('filterAndSortProducts filters by platform, search, price, and sorts', () => {
+  const byPlatform = filterAndSortProducts(SAMPLE_PRODUCTS, { platform: 'Meesho' });
+  assert.equal(byPlatform.length, 1);
+  assert.equal(byPlatform[0].id, 'p3');
+
+  const bySearch = filterAndSortProducts(SAMPLE_PRODUCTS, { search: 'titanium' });
+  assert.equal(bySearch.length, 1);
+  assert.equal(bySearch[0].id, 'p1');
+
+  const priceAsc = filterAndSortProducts(SAMPLE_PRODUCTS, { sortBy: 'price-asc' });
+  assert.deepEqual(
+    priceAsc.map((p) => p.id),
+    ['p3', 'p2', 'p1'],
+  );
+});
+
+test('buildComparisonMatrix aligns specs and marks missing fields clearly', () => {
+  const matrix = buildComparisonMatrix([SAMPLE_PRODUCTS[0], SAMPLE_PRODUCTS[2]]);
+  const batteryRow = matrix.find((r) => r.label === 'Battery Life');
+  assert.ok(batteryRow);
+  assert.deepEqual(batteryRow.values, ['45 hours', 'Not specified']);
+  const discountRow = matrix.find((r) => r.label === 'Listed Discount');
+  assert.ok(discountRow);
+  assert.deepEqual(discountRow.values, ['31% off', 'No discount listed']);
+});

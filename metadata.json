@@ -1,0 +1,6 @@
+{
+  "name": "AETHERIA",
+  "description": "Futuristic 3D affiliate shopping discovery universe featuring curated products from Meesho, Amazon, and Flipkart with full administrative management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

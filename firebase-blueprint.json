@@ -1,0 +1,468 @@
+{
+  "entities": {
+    "AdminRegistry": {
+      "title": "AdminRegistry",
+      "description": "Authorized administrator registry keyed by Firebase UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "Profile": {
+      "title": "Profile",
+      "description": "Registered customer or admin user profile.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "avatarUrl": { "type": "string", "maxLength": 600 },
+        "role": { "type": "string", "enum": ["customer", "admin"] },
+        "isBlocked": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "isBlocked", "createdAt", "updatedAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Shopping category with dedicated 3D environment configuration.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 120, "pattern": "^[a-z0-9-]+$" },
+        "description": { "type": "string", "maxLength": 600 },
+        "imageUrl": { "type": "string", "maxLength": 1000 },
+        "thumbnailUrl": { "type": "string", "maxLength": 1000 },
+        "environmentPreset": {
+          "type": "string",
+          "enum": ["cyber-atelier", "obsidian-tailor", "quantum-lab", "culinary-vault", "violet-prism", "kinetic-track", "aurora-prism", "atelier-noir", "gilded-vault", "pulse-grid", "nebula-loft"]
+        },
+        "accentColor": { "type": "string", "maxLength": 20 },
+        "isVisible": { "type": "boolean" },
+        "sortOrder": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "environmentPreset", "isVisible", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Affiliate product catalog record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 220, "pattern": "^[a-z0-9-]+$" },
+        "description": { "type": "string", "maxLength": 4000 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categorySlug": { "type": "string", "maxLength": 120 },
+        "categoryName": { "type": "string", "maxLength": 120 },
+        "subcategory": { "type": "string", "maxLength": 120 },
+        "brand": { "type": "string", "maxLength": 120 },
+        "platform": { "type": "string", "enum": ["Meesho", "Amazon", "Flipkart"] },
+        "currentPrice": { "type": "number" },
+        "originalPrice": { "type": "number" },
+        "discountPercent": { "type": "number" },
+        "rating": { "type": "number" },
+        "reviewCount": { "type": "number" },
+        "mainImageUrl": { "type": "string", "maxLength": 1000 },
+        "mainThumbnailUrl": { "type": "string", "maxLength": 1000 },
+        "galleryImages": { "type": "array" },
+        "specifications": { "type": "array" },
+        "variants": { "type": "array" },
+        "affiliateUrl": { "type": "string", "minLength": 8, "maxLength": 1500 },
+        "retailerOffers": { "type": "array" },
+        "lastPriceVerifiedAt": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["published", "draft"] },
+        "isFeatured": { "type": "boolean" },
+        "isTrending": { "type": "boolean" },
+        "modelShape": { "type": "string", "enum": ["audio", "watch", "apparel", "appliance", "footwear", "vessel", "gem", "device"] },
+        "modelUrl": { "type": "string", "maxLength": 1000 },
+        "clickCount": { "type": "number" },
+        "affiliateClickCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "categoryId", "categorySlug", "platform", "currentPrice", "mainImageUrl", "affiliateUrl", "status", "isFeatured", "isTrending", "createdAt", "updatedAt"]
+    },
+    "Collection": {
+      "title": "Collection",
+      "description": "Curated product collection.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 600 },
+        "imageUrl": { "type": "string", "maxLength": 1000 },
+        "productIds": { "type": "array" },
+        "isVisible": { "type": "boolean" },
+        "sortOrder": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "productIds", "isVisible", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "Banner": {
+      "title": "Banner",
+      "description": "Promotional campaign banner.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "subtitle": { "type": "string", "maxLength": 240 },
+        "description": { "type": "string", "maxLength": 600 },
+        "imageUrl": { "type": "string", "maxLength": 1000 },
+        "destinationUrl": { "type": "string", "maxLength": 1000 },
+        "ctaLabel": { "type": "string", "maxLength": 60 },
+        "isActive": { "type": "boolean" },
+        "sortOrder": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "imageUrl", "destinationUrl", "isActive", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "WishlistItem": {
+      "title": "WishlistItem",
+      "description": "User saved wishlist product.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "productId", "createdAt"]
+    },
+    "CartItem": {
+      "title": "CartItem",
+      "description": "User shopping bag / affiliate shortlist item.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "variantLabel": { "type": "string", "maxLength": 120 },
+        "quantity": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "productId", "quantity", "createdAt"]
+    },
+    "Review": {
+      "title": "Review",
+      "description": "Customer product review.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "rating": { "type": "number" },
+        "comment": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["productId", "userId", "userName", "rating", "comment", "createdAt"]
+    },
+    "ProductClick": {
+      "title": "ProductClick",
+      "description": "Recorded product click / view analytics event.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "maxLength": 128 },
+        "categorySlug": { "type": "string", "maxLength": 120 },
+        "platform": { "type": "string", "enum": ["Meesho", "Amazon", "Flipkart"] },
+        "userId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["productId", "platform", "createdAt"]
+    },
+    "AffiliateClick": {
+      "title": "AffiliateClick",
+      "description": "Recorded outbound affiliate link click event.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "maxLength": 128 },
+        "platform": { "type": "string", "enum": ["Meesho", "Amazon", "Flipkart"] },
+        "affiliateUrl": { "type": "string", "maxLength": 1500 },
+        "campaign": { "type": "string", "maxLength": 120 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["productId", "platform", "affiliateUrl", "createdAt"]
+    },
+    "WebsiteSettings": {
+      "title": "WebsiteSettings",
+      "description": "Global platform configuration editable via Admin Panel.",
+      "type": "object",
+      "properties": {
+        "siteName": { "type": "string", "maxLength": 100 },
+        "tagline": { "type": "string", "maxLength": 240 },
+        "logoUrl": { "type": "string", "maxLength": 1000 },
+        "faviconUrl": { "type": "string", "maxLength": 1000 },
+        "heroTitle": { "type": "string", "maxLength": 200 },
+        "heroSubtitle": { "type": "string", "maxLength": 500 },
+        "contactEmail": { "type": "string", "maxLength": 200 },
+        "seoTitle": { "type": "string", "maxLength": 160 },
+        "seoDescription": { "type": "string", "maxLength": 400 },
+        "footerText": { "type": "string", "maxLength": 400 },
+        "affiliateDisclosure": { "type": "string", "maxLength": 1200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["siteName", "heroTitle", "affiliateDisclosure", "updatedAt"]
+    },
+    "AdminActivityLog": {
+      "title": "AdminActivityLog",
+      "description": "Audit log of administrative actions.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 200 },
+        "action": { "type": "string", "maxLength": 80 },
+        "entityType": { "type": "string", "maxLength": 80 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "actorEmail", "action", "entityType", "summary", "createdAt"]
+    },
+    "LegalPage": {
+      "title": "LegalPage",
+      "description": "Published or draft Legal Centre document managed via Admin Panel.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "slug": { "type": "string", "maxLength": 120 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "summary": { "type": "string", "maxLength": 600 },
+        "sections": { "type": "array" },
+        "status": { "type": "string", "enum": ["published", "draft"] },
+        "lastReviewedAt": { "type": "string", "maxLength": 40 },
+        "version": { "type": "number" },
+        "lawyerReviewNotes": { "type": "string", "maxLength": 1200 },
+        "requiresLegalReview": { "type": "boolean" },
+        "sortOrder": { "type": "number" },
+        "updatedBy": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["slug", "title", "sections", "status", "lastReviewedAt", "version", "sortOrder", "updatedAt"]
+    },
+    "AffiliatePartner": {
+      "title": "AffiliatePartner",
+      "description": "Partner-specific affiliate compliance rules and status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "platformKey": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "partnerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "accountStatus": { "type": "string", "enum": ["approved", "pending_approval", "paused", "inactive"] },
+        "disclosureText": { "type": "string", "maxLength": 1200 },
+        "approvedDomains": { "type": "array" },
+        "trackingParamName": { "type": "string", "maxLength": 60 },
+        "trackingTagValue": { "type": "string", "maxLength": 120 },
+        "logoUrl": { "type": "string", "maxLength": 1000 },
+        "logoAuthorised": { "type": "boolean" },
+        "linkAndContentRules": { "type": "string", "maxLength": 1500 },
+        "programTermsUrl": { "type": "string", "maxLength": 1000 },
+        "privacyPolicyUrl": { "type": "string", "maxLength": 1000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["platformKey", "partnerName", "accountStatus", "disclosureText", "approvedDomains", "logoAuthorised", "linkAndContentRules", "updatedAt"]
+    },
+    "LegalComplianceSettings": {
+      "title": "LegalComplianceSettings",
+      "description": "Global legal identity placeholders, disclosure notices, and cookie consent configuration.",
+      "type": "object",
+      "properties": {
+        "brandName": { "type": "string", "maxLength": 120 },
+        "contactEmail": { "type": "string", "maxLength": 200 },
+        "legalOwnerPlaceholder": { "type": "string", "maxLength": 240 },
+        "businessEntityStatus": { "type": "string", "maxLength": 300 },
+        "registeredAddressPlaceholder": { "type": "string", "maxLength": 400 },
+        "phonePlaceholder": { "type": "string", "maxLength": 120 },
+        "grievanceOfficerPlaceholder": { "type": "string", "maxLength": 300 },
+        "gstinPanPlaceholder": { "type": "string", "maxLength": 120 },
+        "amazonRequiredStatement": { "type": "string", "maxLength": 400 },
+        "productPriceNotice": { "type": "string", "maxLength": 600 },
+        "defaultAffiliateLabel": { "type": "string", "maxLength": 200 },
+        "analyticsConsentRequired": { "type": "boolean" },
+        "cookieRetentionDays": { "type": "number" },
+        "dataRetentionSummary": { "type": "string", "maxLength": 1000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["brandName", "contactEmail", "amazonRequiredStatement", "productPriceNotice", "analyticsConsentRequired", "updatedAt"]
+    },
+    "PolicyChangeLog": {
+      "title": "PolicyChangeLog",
+      "description": "History of revisions made to Legal Centre pages.",
+      "type": "object",
+      "properties": {
+        "pageId": { "type": "string", "maxLength": 128 },
+        "pageTitle": { "type": "string", "maxLength": 200 },
+        "version": { "type": "number" },
+        "changeSummary": { "type": "string", "maxLength": 400 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["pageId", "pageTitle", "version", "changeSummary", "actorUid", "actorEmail", "createdAt"]
+    },
+    "GrievanceReport": {
+      "title": "GrievanceReport",
+      "description": "Visitor contact inquiry, privacy request, or grievance ticket (PII protected).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "referenceNumber": { "type": "string", "maxLength": 60 },
+        "category": { "type": "string", "maxLength": 100 },
+        "senderName": { "type": "string", "maxLength": 120 },
+        "senderEmail": { "type": "string", "maxLength": 200 },
+        "orderOrProductRef": { "type": "string", "maxLength": 160 },
+        "message": { "type": "string", "maxLength": 2500 },
+        "consentAcknowledged": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["open", "in_review", "resolved", "closed"] },
+        "adminResponseNote": { "type": "string", "maxLength": 2000 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["referenceNumber", "category", "senderName", "senderEmail", "message", "consentAcknowledged", "status", "createdAt", "updatedAt"]
+    },
+    "IpInfringementReport": {
+      "title": "IpInfringementReport",
+      "description": "Copyright, trademark, or image permission report (PII protected).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "referenceNumber": { "type": "string", "maxLength": 60 },
+        "reportType": { "type": "string", "maxLength": 80 },
+        "claimantName": { "type": "string", "maxLength": 120 },
+        "claimantEmail": { "type": "string", "maxLength": 200 },
+        "affectedUrlOrProduct": { "type": "string", "maxLength": 500 },
+        "ownershipDetails": { "type": "string", "maxLength": 2500 },
+        "requestedAction": { "type": "string", "enum": ["Remove Content", "Update Attribution", "Replace Image"] },
+        "goodFaithDeclaration": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["open", "under_review", "removed", "resolved", "rejected"] },
+        "adminResolutionNote": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["referenceNumber", "reportType", "claimantName", "claimantEmail", "affectedUrlOrProduct", "ownershipDetails", "requestedAction", "goodFaithDeclaration", "status", "createdAt", "updatedAt"]
+    },
+    "UserStyleCollection": {
+      "title": "UserStyleCollection",
+      "description": "Visitor-created personal style collection stored under their profile.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "productIds": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "name", "productIds", "createdAt", "updatedAt"]
+    },
+    "SystemBackup": {
+      "title": "SystemBackup",
+      "description": "Verified catalog and compliance recovery snapshot.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "checksum": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "createdBy": { "type": "string", "maxLength": 200 },
+        "counts": { "type": "object" },
+        "snapshot": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "label", "checksum", "createdBy", "counts", "snapshot", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRegistry" },
+      "description": "Authorized admin users."
+    },
+    "/profiles/{uid}": {
+      "schema": { "$ref": "#/entities/Profile" },
+      "description": "User profiles (PII protected)."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Product discovery categories."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Affiliate product catalog."
+    },
+    "/collections/{collectionId}": {
+      "schema": { "$ref": "#/entities/Collection" },
+      "description": "Curated product collections."
+    },
+    "/banners/{bannerId}": {
+      "schema": { "$ref": "#/entities/Banner" },
+      "description": "Promotional campaign banners."
+    },
+    "/wishlists/{uid}/items/{productId}": {
+      "schema": { "$ref": "#/entities/WishlistItem" },
+      "description": "Per-user wishlist items."
+    },
+    "/carts/{uid}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/CartItem" },
+      "description": "Per-user shopping bag shortlist items."
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/Review" },
+      "description": "Customer product reviews."
+    },
+    "/product_clicks/{clickId}": {
+      "schema": { "$ref": "#/entities/ProductClick" },
+      "description": "Product click telemetry."
+    },
+    "/affiliate_clicks/{clickId}": {
+      "schema": { "$ref": "#/entities/AffiliateClick" },
+      "description": "Outbound affiliate link click telemetry."
+    },
+    "/website_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/WebsiteSettings" },
+      "description": "Global site configuration."
+    },
+    "/admin_activity_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminActivityLog" },
+      "description": "Admin audit trail."
+    },
+    "/legal_pages/{pageId}": {
+      "schema": { "$ref": "#/entities/LegalPage" },
+      "description": "Managed Legal Centre pages."
+    },
+    "/affiliate_partners/{partnerId}": {
+      "schema": { "$ref": "#/entities/AffiliatePartner" },
+      "description": "Partner compliance status and disclosures."
+    },
+    "/legal_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/LegalComplianceSettings" },
+      "description": "Global legal identity placeholders and cookie settings."
+    },
+    "/policy_change_logs/{logId}": {
+      "schema": { "$ref": "#/entities/PolicyChangeLog" },
+      "description": "Legal document revision history."
+    },
+    "/grievance_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/GrievanceReport" },
+      "description": "Visitor inquiries, privacy requests, and grievances (admin read-only)."
+    },
+    "/ip_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/IpInfringementReport" },
+      "description": "Copyright and image takedown reports (admin read-only)."
+    },
+    "/profiles/{uid}/style_collections/{collectionId}": {
+      "schema": { "$ref": "#/entities/UserStyleCollection" },
+      "description": "Visitor-owned style collections."
+    },
+    "/system_backups/{backupId}": {
+      "schema": { "$ref": "#/entities/SystemBackup" },
+      "description": "Admin-only recovery backup snapshots."
+    }
+  }
+}

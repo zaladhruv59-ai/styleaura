@@ -1,0 +1,1567 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  OperationType,
+} from '../integrations/firebase';
+import type {
+  AdminActivityLog,
+  AffiliateClickEvent,
+  AffiliatePartnerConfig,
+  Banner,
+  CartItem,
+  Category,
+  Collection,
+  DatabaseFailureLog,
+  GrievanceCategory,
+  GrievanceReport,
+  GrievanceStatus,
+  IpInfringementReport,
+  IpReportStatus,
+  IpReportType,
+  LegalComplianceSettings,
+  LegalPageDoc,
+  PolicyChangeLog,
+  Product,
+  ProductClickEvent,
+  Review,
+  ShoppingPlatform,
+  SystemBackupRecord,
+  UserProfile,
+  UserStyleCollection,
+  WebsiteSettings,
+} from '../types';
+import { hasAnalyticsConsent } from '../contexts/CookieConsentContext';
+import {
+  buildDefaultAffiliatePartners,
+  buildDefaultLegalPages,
+  DEFAULT_LEGAL_SETTINGS,
+  generateComplianceReference,
+  sanitizeTextInput,
+} from '../utils/compliance';
+import {
+  DEFAULT_WEBSITE_SETTINGS,
+  SEED_BANNERS,
+  SEED_CATEGORIES,
+  SEED_COLLECTIONS,
+  SEED_PRODUCTS,
+} from './seedData';
+
+const DB_DIAGNOSTICS_KEY = 'styleaura_db_diagnostics_v1';
+
+export function recordDatabaseFailure(operation: string, path: string, err: unknown): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const message = err instanceof Error ? err.message : String(err);
+    const entry: DatabaseFailureLog = {
+      id: `dberr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      operation,
+      path,
+      message: message.slice(0, 400),
+      createdAt: new Date().toISOString(),
+    };
+    const raw = localStorage.getItem(DB_DIAGNOSTICS_KEY);
+    const existing = raw ? (JSON.parse(raw) as DatabaseFailureLog[]) : [];
+    localStorage.setItem(DB_DIAGNOSTICS_KEY, JSON.stringify([entry, ...existing].slice(0, 30)));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getDatabaseFailureLogs(): DatabaseFailureLog[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(DB_DIAGNOSTICS_KEY);
+    return raw ? (JSON.parse(raw) as DatabaseFailureLog[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function clearDatabaseFailureLogs(): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(DB_DIAGNOSTICS_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+// ==========================================
+// PUBLIC CATALOG READS (WITH SEED FALLBACK IF DB EMPTY)
+// ==========================================
+
+export async function fetchPublishedProducts(includeDrafts = false): Promise<Product[]> {
+  const path = 'products';
+  try {
+    const colRef = collection(db, path);
+    const q = includeDrafts
+      ? query(colRef, limit(200))
+      : query(colRef, where('status', '==', 'published'), limit(200));
+    const snap = await getDocs(q);
+    if (snap.empty && !includeDrafts) {
+      return SEED_PRODUCTS;
+    }
+    return snap.docs.map((d) => ({ ...(d.data() as Product), id: d.id }));
+  } catch (error) {
+    recordDatabaseFailure('LIST', path, error);
+    if (includeDrafts) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+    // If initial rules check or offline, degrade gracefully for public browsing only
+    return SEED_PRODUCTS;
+  }
+}
+
+export async function fetchAdminProducts(): Promise<Product[]> {
+  const path = 'products';
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(250)));
+    return snap.docs.map((d) => ({ ...(d.data() as Product), id: d.id }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchProductBySlug(slug: string, isAdmin = false): Promise<Product | null> {
+  const path = 'products';
+  try {
+    const q = isAdmin
+      ? query(collection(db, path), where('slug', '==', slug), limit(1))
+      : query(
+          collection(db, path),
+          where('slug', '==', slug),
+          where('status', '==', 'published'),
+          limit(1),
+        );
+    const snap = await getDocs(q);
+    if (!snap.empty) {
+      const d = snap.docs[0];
+      return { ...(d.data() as Product), id: d.id };
+    }
+    return SEED_PRODUCTS.find((p) => p.slug === slug) ?? null;
+  } catch {
+    return SEED_PRODUCTS.find((p) => p.slug === slug) ?? null;
+  }
+}
+
+export async function fetchCategories(includeHidden = false): Promise<Category[]> {
+  const path = 'categories';
+  try {
+    const q = includeHidden
+      ? query(collection(db, path), orderBy('sortOrder', 'asc'), limit(100))
+      : query(
+          collection(db, path),
+          where('isVisible', '==', true),
+          limit(100),
+        );
+    const snap = await getDocs(q);
+    if (snap.empty && !includeHidden) {
+      return SEED_CATEGORIES;
+    }
+    const items = snap.docs.map((d) => ({ ...(d.data() as Category), id: d.id }));
+    return items.sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+  } catch (error) {
+    if (includeHidden) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+    return SEED_CATEGORIES;
+  }
+}
+
+function normalizeCollection(col: Collection): Collection {
+  if (col.description === 'Most-explored 3D showroom releases across electronics, footwear, and horology.') {
+    return {
+      ...col,
+      description: 'Most-explored editorial releases across electronics, footwear, and horology.',
+    };
+  }
+  return col;
+}
+
+function normalizeBanner(ban: Banner): Banner {
+  if (ban.id === 'banner-aether-audio' && ban.title === 'Spatial Studio Series 2026') {
+    return {
+      ...ban,
+      title: SEED_BANNERS[0].title,
+      subtitle: SEED_BANNERS[0].subtitle,
+      description: SEED_BANNERS[0].description,
+      ctaLabel: SEED_BANNERS[0].ctaLabel,
+    };
+  }
+  return ban;
+}
+
+function normalizeWebsiteSettings(data: WebsiteSettings): WebsiteSettings {
+  const isLegacyName =
+    !data.siteName ||
+    data.siteName.toUpperCase() === 'AETHERIA';
+  const isLegacyEmail =
+    !data.contactEmail ||
+    data.contactEmail.includes('aetheria-universe.example');
+  const isLegacyHeroTitle =
+    data.heroTitle === 'Discover curated objects in an interactive 3D showroom.';
+  const isLegacyHeroSub =
+    typeof data.heroSubtitle === 'string' &&
+    (data.heroSubtitle.includes('inside bespoke spatial environments') ||
+      data.heroSubtitle.includes('from Meesho, Amazon, and Flipkart'));
+  const isLegacySeo =
+    data.seoTitle === 'AETHERIA — 3D Shopping Universe' ||
+    data.seoTitle === 'AETHERIA — Editorial Shopping Discovery';
+  const isLegacyFooter =
+    !data.footerText ||
+    data.footerText.includes('AETHERIA');
+  const isLegacyDisclosure =
+    typeof data.affiliateDisclosure === 'string' &&
+    (data.affiliateDisclosure.includes('independent 3D product discovery platform') ||
+      data.affiliateDisclosure.includes('Aetheria is an independent'));
+
+  return {
+    ...data,
+    siteName: isLegacyName ? DEFAULT_WEBSITE_SETTINGS.siteName : data.siteName,
+    tagline:
+      data.tagline === 'Futuristic 3D Affiliate Shopping Universe'
+        ? DEFAULT_WEBSITE_SETTINGS.tagline
+        : data.tagline,
+    contactEmail: isLegacyEmail ? DEFAULT_WEBSITE_SETTINGS.contactEmail : data.contactEmail,
+    heroTitle: isLegacyHeroTitle ? DEFAULT_WEBSITE_SETTINGS.heroTitle : data.heroTitle,
+    heroSubtitle: isLegacyHeroSub ? DEFAULT_WEBSITE_SETTINGS.heroSubtitle : data.heroSubtitle,
+    seoTitle: isLegacySeo ? DEFAULT_WEBSITE_SETTINGS.seoTitle : data.seoTitle,
+    footerText: isLegacyFooter ? DEFAULT_WEBSITE_SETTINGS.footerText : data.footerText,
+    affiliateDisclosure: isLegacyDisclosure
+      ? DEFAULT_WEBSITE_SETTINGS.affiliateDisclosure
+      : data.affiliateDisclosure,
+  };
+}
+
+export async function fetchCollections(includeHidden = false): Promise<Collection[]> {
+  const path = 'collections';
+  try {
+    const q = includeHidden
+      ? query(collection(db, path), limit(100))
+      : query(collection(db, path), where('isVisible', '==', true), limit(100));
+    const snap = await getDocs(q);
+    if (snap.empty && !includeHidden) {
+      return SEED_COLLECTIONS;
+    }
+    const items = snap.docs.map((d) => normalizeCollection({ ...(d.data() as Collection), id: d.id }));
+    return items.sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+  } catch (error) {
+    if (includeHidden) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+    return SEED_COLLECTIONS;
+  }
+}
+
+export async function fetchBanners(includeInactive = false): Promise<Banner[]> {
+  const path = 'banners';
+  try {
+    const q = includeInactive
+      ? query(collection(db, path), limit(50))
+      : query(collection(db, path), where('isActive', '==', true), limit(50));
+    const snap = await getDocs(q);
+    if (snap.empty && !includeInactive) {
+      return SEED_BANNERS;
+    }
+    const items = snap.docs.map((d) => normalizeBanner({ ...(d.data() as Banner), id: d.id }));
+    return items.sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+  } catch (error) {
+    if (includeInactive) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+    return SEED_BANNERS;
+  }
+}
+
+export async function fetchWebsiteSettings(): Promise<WebsiteSettings> {
+  try {
+    const snap = await getDoc(doc(db, 'website_settings', 'main'));
+    if (snap.exists()) {
+      return normalizeWebsiteSettings(snap.data() as WebsiteSettings);
+    }
+    return DEFAULT_WEBSITE_SETTINGS;
+  } catch {
+    return DEFAULT_WEBSITE_SETTINGS;
+  }
+}
+
+// ==========================================
+// ADMIN SEEDING & CATALOG MUTATIONS
+// ==========================================
+
+export async function seedInitialCatalogIfEmpty(): Promise<boolean> {
+  try {
+    const existingCats = await getDocs(query(collection(db, 'categories'), limit(1)));
+    const existingProds = await getDocs(query(collection(db, 'products'), limit(1)));
+    if (!existingCats.empty && !existingProds.empty) {
+      return false;
+    }
+
+    const batch = writeBatch(db);
+    if (existingCats.empty) {
+      for (const cat of SEED_CATEGORIES) {
+        batch.set(doc(db, 'categories', cat.id), {
+          ...cat,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    if (existingProds.empty) {
+      for (const prod of SEED_PRODUCTS) {
+        batch.set(doc(db, 'products', prod.id), {
+          ...prod,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    const existingCols = await getDocs(query(collection(db, 'collections'), limit(1)));
+    if (existingCols.empty) {
+      for (const col of SEED_COLLECTIONS) {
+        batch.set(doc(db, 'collections', col.id), {
+          ...col,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    const existingBanners = await getDocs(query(collection(db, 'banners'), limit(1)));
+    if (existingBanners.empty) {
+      for (const ban of SEED_BANNERS) {
+        batch.set(doc(db, 'banners', ban.id), {
+          ...ban,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    const settingsSnap = await getDoc(doc(db, 'website_settings', 'main'));
+    if (!settingsSnap.exists()) {
+      batch.set(doc(db, 'website_settings', 'main'), {
+        ...DEFAULT_WEBSITE_SETTINGS,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    await logAdminActivity('SEED', 'catalog', 'all', 'Initialized starter catalog in Firestore');
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'catalog-seed');
+  }
+}
+
+export async function logAdminActivity(
+  action: string,
+  entityType: string,
+  entityId: string,
+  summary: string,
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  const id = makeId('log');
+  const path = `admin_activity_logs/${id}`;
+  try {
+    await setDoc(doc(db, 'admin_activity_logs', id), {
+      actorUid: user.uid,
+      actorEmail: user.email || 'admin@styleaura.local',
+      action,
+      entityType,
+      entityId,
+      summary,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function saveProduct(
+  product: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>,
+  existingId?: string,
+): Promise<string> {
+  const id = existingId || makeId('prod');
+  const path = `products/${id}`;
+  try {
+    const sanitizedOffers = (product.retailerOffers || [])
+      .filter(
+        (o) =>
+          o &&
+          (o.platform === 'Amazon' || o.platform === 'Flipkart' || o.platform === 'Meesho') &&
+          typeof o.affiliateUrl === 'string' &&
+          o.affiliateUrl.trim().length >= 8 &&
+          typeof o.currentPrice === 'number' &&
+          o.currentPrice >= 0,
+      )
+      .slice(0, 6)
+      .map((o) => ({
+        platform: o.platform,
+        affiliateUrl: o.affiliateUrl.trim(),
+        currentPrice: Number(o.currentPrice),
+        ...(typeof o.originalPrice === 'number' && o.originalPrice > 0
+          ? { originalPrice: Number(o.originalPrice) }
+          : {}),
+        ...(o.note ? { note: sanitizeTextInput(o.note, 120) } : {}),
+      }));
+
+    const cleanPayload: Record<string, unknown> = {
+      id,
+      name: product.name.trim(),
+      slug: product.slug.trim(),
+      description: product.description.trim(),
+      categoryId: product.categoryId,
+      categorySlug: product.categorySlug,
+      categoryName: product.categoryName || '',
+      subcategory: product.subcategory || '',
+      brand: product.brand || '',
+      platform: product.platform,
+      currentPrice: Number(product.currentPrice),
+      mainImageUrl: product.mainImageUrl,
+      mainThumbnailUrl: product.mainThumbnailUrl || product.mainImageUrl,
+      galleryImages: product.galleryImages || [],
+      specifications: product.specifications || [],
+      variants: product.variants || [],
+      affiliateUrl: product.affiliateUrl.trim(),
+      retailerOffers: sanitizedOffers,
+      lastPriceVerifiedAt:
+        (product.lastPriceVerifiedAt || '').trim().slice(0, 40) ||
+        new Date().toISOString().slice(0, 10),
+      status: product.status,
+      isFeatured: Boolean(product.isFeatured),
+      isTrending: Boolean(product.isTrending),
+      modelShape: product.modelShape || 'device',
+      modelUrl: (product.modelUrl || '').trim(),
+      clickCount: product.clickCount ?? 0,
+      affiliateClickCount: product.affiliateClickCount ?? 0,
+      updatedAt: serverTimestamp(),
+    };
+    if (typeof product.originalPrice === 'number' && product.originalPrice > 0) {
+      cleanPayload.originalPrice = product.originalPrice;
+    }
+    if (typeof product.discountPercent === 'number' && product.discountPercent >= 0) {
+      cleanPayload.discountPercent = product.discountPercent;
+    }
+    if (typeof product.rating === 'number' && product.rating > 0) {
+      cleanPayload.rating = product.rating;
+    }
+    if (typeof product.reviewCount === 'number' && product.reviewCount >= 0) {
+      cleanPayload.reviewCount = product.reviewCount;
+    }
+
+    if (existingId) {
+      const existingSnap = await getDoc(doc(db, 'products', existingId));
+      cleanPayload.createdAt = existingSnap.exists()
+        ? existingSnap.data().createdAt
+        : serverTimestamp();
+      await setDoc(doc(db, 'products', existingId), cleanPayload);
+      await logAdminActivity('UPDATE', 'product', existingId, `Updated product "${product.name}"`);
+    } else {
+      cleanPayload.createdAt = serverTimestamp();
+      await setDoc(doc(db, 'products', id), cleanPayload);
+      await logAdminActivity('CREATE', 'product', id, `Created product "${product.name}"`);
+    }
+    return id;
+  } catch (error) {
+    recordDatabaseFailure('WRITE', path, error);
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function batchUpdateProducts(
+  items: Product[],
+  summary: string,
+): Promise<number> {
+  if (items.length === 0) return 0;
+  const path = 'products';
+  try {
+    const batch = writeBatch(db);
+    for (const prod of items) {
+      const cleanOffers = (prod.retailerOffers || []).slice(0, 6);
+      const payload: Record<string, unknown> = {
+        id: prod.id,
+        name: prod.name.trim(),
+        slug: prod.slug.trim(),
+        description: prod.description.trim(),
+        categoryId: prod.categoryId,
+        categorySlug: prod.categorySlug,
+        categoryName: prod.categoryName || '',
+        subcategory: prod.subcategory || '',
+        brand: prod.brand || '',
+        platform: prod.platform,
+        currentPrice: Number(prod.currentPrice),
+        mainImageUrl: prod.mainImageUrl,
+        mainThumbnailUrl: prod.mainThumbnailUrl || prod.mainImageUrl,
+        galleryImages: prod.galleryImages || [],
+        specifications: prod.specifications || [],
+        variants: prod.variants || [],
+        affiliateUrl: prod.affiliateUrl.trim(),
+        retailerOffers: cleanOffers,
+        lastPriceVerifiedAt: prod.lastPriceVerifiedAt || new Date().toISOString().slice(0, 10),
+        status: prod.status,
+        isFeatured: Boolean(prod.isFeatured),
+        isTrending: Boolean(prod.isTrending),
+        modelShape: prod.modelShape || 'device',
+        modelUrl: (prod.modelUrl || '').trim(),
+        clickCount: prod.clickCount ?? 0,
+        affiliateClickCount: prod.affiliateClickCount ?? 0,
+        createdAt: prod.createdAt ?? serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (typeof prod.originalPrice === 'number' && prod.originalPrice > 0) {
+        payload.originalPrice = prod.originalPrice;
+      }
+      if (typeof prod.discountPercent === 'number' && prod.discountPercent >= 0) {
+        payload.discountPercent = prod.discountPercent;
+      }
+      batch.set(doc(db, 'products', prod.id), payload);
+    }
+    await batch.commit();
+    await logAdminActivity('BULK_UPDATE', 'product', 'batch', summary);
+    return items.length;
+  } catch (error) {
+    recordDatabaseFailure('BULK_WRITE', path, error);
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteProductById(productId: string, productName: string): Promise<void> {
+  const path = `products/${productId}`;
+  try {
+    await deleteDoc(doc(db, 'products', productId));
+    await logAdminActivity('DELETE', 'product', productId, `Deleted product "${productName}"`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function saveCategory(
+  category: Omit<Category, 'id' | 'createdAt' | 'updatedAt'>,
+  existingId?: string,
+): Promise<string> {
+  const id = existingId || makeId('cat');
+  const path = `categories/${id}`;
+  try {
+    const payload: Record<string, unknown> = {
+      id,
+      name: category.name.trim(),
+      slug: category.slug.trim(),
+      description: (category.description || '').trim(),
+      imageUrl: category.imageUrl || '',
+      thumbnailUrl: category.thumbnailUrl || category.imageUrl || '',
+      environmentPreset: category.environmentPreset,
+      accentColor: category.accentColor || '#3B82F6',
+      isVisible: Boolean(category.isVisible),
+      sortOrder: Number(category.sortOrder ?? 1),
+      updatedAt: serverTimestamp(),
+    };
+    if (existingId) {
+      const snap = await getDoc(doc(db, 'categories', existingId));
+      payload.createdAt = snap.exists() ? snap.data().createdAt : serverTimestamp();
+      await setDoc(doc(db, 'categories', existingId), payload);
+      await logAdminActivity('UPDATE', 'category', existingId, `Updated category "${category.name}"`);
+    } else {
+      payload.createdAt = serverTimestamp();
+      await setDoc(doc(db, 'categories', id), payload);
+      await logAdminActivity('CREATE', 'category', id, `Created category "${category.name}"`);
+    }
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteCategoryById(categoryId: string, name: string): Promise<void> {
+  const path = `categories/${categoryId}`;
+  try {
+    await deleteDoc(doc(db, 'categories', categoryId));
+    await logAdminActivity('DELETE', 'category', categoryId, `Deleted category "${name}"`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function saveCollection(
+  colData: Omit<Collection, 'id' | 'createdAt' | 'updatedAt'>,
+  existingId?: string,
+): Promise<string> {
+  const id = existingId || makeId('col');
+  const path = `collections/${id}`;
+  try {
+    const payload: Record<string, unknown> = {
+      id,
+      name: colData.name.trim(),
+      slug: colData.slug.trim(),
+      description: (colData.description || '').trim(),
+      imageUrl: colData.imageUrl || '',
+      productIds: colData.productIds || [],
+      isVisible: Boolean(colData.isVisible),
+      sortOrder: Number(colData.sortOrder ?? 1),
+      updatedAt: serverTimestamp(),
+    };
+    if (existingId) {
+      const snap = await getDoc(doc(db, 'collections', existingId));
+      payload.createdAt = snap.exists() ? snap.data().createdAt : serverTimestamp();
+      await setDoc(doc(db, 'collections', existingId), payload);
+      await logAdminActivity('UPDATE', 'collection', existingId, `Updated collection "${colData.name}"`);
+    } else {
+      payload.createdAt = serverTimestamp();
+      await setDoc(doc(db, 'collections', id), payload);
+      await logAdminActivity('CREATE', 'collection', id, `Created collection "${colData.name}"`);
+    }
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteCollectionById(collectionId: string, name: string): Promise<void> {
+  const path = `collections/${collectionId}`;
+  try {
+    await deleteDoc(doc(db, 'collections', collectionId));
+    await logAdminActivity('DELETE', 'collection', collectionId, `Deleted collection "${name}"`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function saveBanner(
+  banner: Omit<Banner, 'id' | 'createdAt' | 'updatedAt'>,
+  existingId?: string,
+): Promise<string> {
+  const id = existingId || makeId('banner');
+  const path = `banners/${id}`;
+  try {
+    const payload: Record<string, unknown> = {
+      id,
+      title: banner.title.trim(),
+      subtitle: (banner.subtitle || '').trim(),
+      description: (banner.description || '').trim(),
+      imageUrl: banner.imageUrl,
+      destinationUrl: banner.destinationUrl.trim(),
+      ctaLabel: (banner.ctaLabel || 'Explore').trim(),
+      isActive: Boolean(banner.isActive),
+      sortOrder: Number(banner.sortOrder ?? 1),
+      updatedAt: serverTimestamp(),
+    };
+    if (existingId) {
+      const snap = await getDoc(doc(db, 'banners', existingId));
+      payload.createdAt = snap.exists() ? snap.data().createdAt : serverTimestamp();
+      await setDoc(doc(db, 'banners', existingId), payload);
+      await logAdminActivity('UPDATE', 'banner', existingId, `Updated banner "${banner.title}"`);
+    } else {
+      payload.createdAt = serverTimestamp();
+      await setDoc(doc(db, 'banners', id), payload);
+      await logAdminActivity('CREATE', 'banner', id, `Created banner "${banner.title}"`);
+    }
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteBannerById(bannerId: string, title: string): Promise<void> {
+  const path = `banners/${bannerId}`;
+  try {
+    await deleteDoc(doc(db, 'banners', bannerId));
+    await logAdminActivity('DELETE', 'banner', bannerId, `Deleted banner "${title}"`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function saveWebsiteSettings(settings: WebsiteSettings): Promise<void> {
+  const path = 'website_settings/main';
+  try {
+    await setDoc(doc(db, 'website_settings', 'main'), {
+      siteName: settings.siteName.trim(),
+      tagline: (settings.tagline || '').trim(),
+      logoUrl: settings.logoUrl || '',
+      faviconUrl: settings.faviconUrl || '',
+      heroTitle: settings.heroTitle.trim(),
+      heroSubtitle: (settings.heroSubtitle || '').trim(),
+      contactEmail: (settings.contactEmail || '').trim(),
+      seoTitle: (settings.seoTitle || '').trim(),
+      seoDescription: (settings.seoDescription || '').trim(),
+      footerText: (settings.footerText || '').trim(),
+      affiliateDisclosure: settings.affiliateDisclosure.trim(),
+      updatedAt: serverTimestamp(),
+    });
+    await logAdminActivity('UPDATE', 'settings', 'main', 'Updated website settings');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+// ==========================================
+// USER PROFILES, WISHLISTS, CARTS, REVIEWS
+// ==========================================
+
+export async function fetchAllProfiles(): Promise<UserProfile[]> {
+  const path = 'profiles';
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(200)));
+    return snap.docs.map((d) => d.data() as UserProfile);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function toggleUserBlocked(uid: string, nextBlocked: boolean, email: string): Promise<void> {
+  const path = `profiles/${uid}`;
+  try {
+    await updateDoc(doc(db, 'profiles', uid), {
+      isBlocked: nextBlocked,
+      updatedAt: serverTimestamp(),
+    });
+    await logAdminActivity(
+      nextBlocked ? 'BLOCK_USER' : 'UNBLOCK_USER',
+      'profile',
+      uid,
+      `${nextBlocked ? 'Blocked' : 'Unblocked'} user ${email}`,
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function fetchUserWishlist(uid: string): Promise<string[]> {
+  const path = `wishlists/${uid}/items`;
+  try {
+    const snap = await getDocs(query(collection(db, 'wishlists', uid, 'items'), limit(100)));
+    return snap.docs.map((d) => d.id);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function addToUserWishlist(uid: string, productId: string): Promise<void> {
+  const path = `wishlists/${uid}/items/${productId}`;
+  try {
+    await setDoc(doc(db, 'wishlists', uid, 'items', productId), {
+      userId: uid,
+      productId,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function removeFromUserWishlist(uid: string, productId: string): Promise<void> {
+  const path = `wishlists/${uid}/items/${productId}`;
+  try {
+    await deleteDoc(doc(db, 'wishlists', uid, 'items', productId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchUserCart(uid: string): Promise<CartItem[]> {
+  const path = `carts/${uid}/items`;
+  try {
+    const snap = await getDocs(query(collection(db, 'carts', uid, 'items'), limit(100)));
+    return snap.docs.map((d) => ({ ...(d.data() as CartItem), id: d.id }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function upsertUserCartItem(
+  uid: string,
+  productId: string,
+  variantLabel: string,
+  quantity: number,
+  existingId?: string,
+): Promise<string> {
+  const id = existingId || productId;
+  const path = `carts/${uid}/items/${id}`;
+  try {
+    if (existingId) {
+      await updateDoc(doc(db, 'carts', uid, 'items', id), {
+        quantity,
+        variantLabel,
+      });
+    } else {
+      await setDoc(doc(db, 'carts', uid, 'items', id), {
+        userId: uid,
+        productId,
+        variantLabel,
+        quantity,
+        createdAt: serverTimestamp(),
+      });
+    }
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function removeUserCartItem(uid: string, itemId: string): Promise<void> {
+  const path = `carts/${uid}/items/${itemId}`;
+  try {
+    await deleteDoc(doc(db, 'carts', uid, 'items', itemId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchProductReviews(productId: string): Promise<Review[]> {
+  const path = 'reviews';
+  try {
+    const snap = await getDocs(
+      query(collection(db, path), where('productId', '==', productId), limit(50)),
+    );
+    return snap.docs.map((d) => ({ ...(d.data() as Review), id: d.id }));
+  } catch {
+    return [];
+  }
+}
+
+export async function submitProductReview(
+  productId: string,
+  rating: number,
+  comment: string,
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sign in required to submit a review.');
+  const id = makeId('rev');
+  const path = `reviews/${id}`;
+  try {
+    await setDoc(doc(db, 'reviews', id), {
+      productId,
+      userId: user.uid,
+      userName: user.displayName || user.email?.split('@')[0] || 'StyleAura Member',
+      rating,
+      comment: comment.trim(),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+// ==========================================
+// CLICK TRACKING & ADMIN ANALYTICS
+// ==========================================
+
+export async function recordProductClick(
+  product: Product,
+  consentRequired = true,
+): Promise<void> {
+  if (consentRequired && !hasAnalyticsConsent()) return;
+  const id = makeId('pclk');
+  try {
+    await setDoc(doc(db, 'product_clicks', id), {
+      productId: product.id,
+      categorySlug: product.categorySlug,
+      platform: product.platform,
+      userId: auth.currentUser?.uid || '',
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking telemetry
+  }
+}
+
+export async function recordAffiliateClick(
+  product: Product,
+  campaign = 'storefront',
+  consentRequired = true,
+): Promise<void> {
+  if (consentRequired && !hasAnalyticsConsent()) return;
+  const id = makeId('aclk');
+  try {
+    await setDoc(doc(db, 'affiliate_clicks', id), {
+      productId: product.id,
+      platform: product.platform,
+      affiliateUrl: product.affiliateUrl,
+      campaign,
+      userId: auth.currentUser?.uid || '',
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking telemetry
+  }
+}
+
+export async function fetchAnalyticsData(): Promise<{
+  productClicks: ProductClickEvent[];
+  affiliateClicks: AffiliateClickEvent[];
+  activityLogs: AdminActivityLog[];
+}> {
+  try {
+    const [pSnap, aSnap, logSnap] = await Promise.all([
+      getDocs(query(collection(db, 'product_clicks'), limit(500))),
+      getDocs(query(collection(db, 'affiliate_clicks'), limit(500))),
+      getDocs(query(collection(db, 'admin_activity_logs'), limit(100))),
+    ]);
+    return {
+      productClicks: pSnap.docs.map((d) => ({ ...(d.data() as ProductClickEvent), id: d.id })),
+      affiliateClicks: aSnap.docs.map((d) => ({ ...(d.data() as AffiliateClickEvent), id: d.id })),
+      activityLogs: logSnap.docs.map((d) => ({ ...(d.data() as AdminActivityLog), id: d.id })),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'analytics');
+  }
+}
+
+// ==========================================
+// LEGAL CENTRE, PARTNERS, GRIEVANCE & IP REPORTS
+// ==========================================
+
+export async function fetchLegalPages(includeDrafts = false): Promise<LegalPageDoc[]> {
+  const path = 'legal_pages';
+  const defaults = buildDefaultLegalPages();
+  try {
+    const q = includeDrafts
+      ? query(collection(db, path), limit(30))
+      : query(collection(db, path), where('status', '==', 'published'), limit(30));
+    const snap = await getDocs(q);
+    if (snap.empty) {
+      return includeDrafts ? defaults : defaults.filter((d) => d.status === 'published');
+    }
+    const dbMap = new Map<string, LegalPageDoc>();
+    for (const d of snap.docs) {
+      dbMap.set(d.id, { ...(d.data() as LegalPageDoc), id: d.id });
+    }
+    // Merge any missing defaults when browsing public published pages so all 9 pages always resolve
+    const merged: LegalPageDoc[] = defaults
+      .map((def) => dbMap.get(def.id) ?? def)
+      .filter((p) => includeDrafts || p.status === 'published');
+
+    for (const [id, docItem] of dbMap.entries()) {
+      if (!merged.some((m) => m.id === id) && (includeDrafts || docItem.status === 'published')) {
+        merged.push(docItem);
+      }
+    }
+    return merged.sort((a, b) => (a.sortOrder ?? 99) - (b.sortOrder ?? 99));
+  } catch (error) {
+    if (includeDrafts) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+    return defaults;
+  }
+}
+
+export async function saveLegalPage(
+  page: LegalPageDoc,
+  changeSummary = 'Updated legal page content',
+): Promise<void> {
+  const id = page.id || page.slug;
+  const path = `legal_pages/${id}`;
+  const user = auth.currentUser;
+  const nextVersion = Math.max(1, Number(page.version || 1));
+  try {
+    await setDoc(doc(db, 'legal_pages', id), {
+      id,
+      slug: page.slug,
+      title: sanitizeTextInput(page.title, 200),
+      summary: sanitizeTextInput(page.summary, 600),
+      sections: page.sections.slice(0, 25).map((s) => ({
+        heading: sanitizeTextInput(s.heading, 200),
+        body: sanitizeTextInput(s.body, 8000),
+        ...(typeof s.requiresLegalReview === 'boolean'
+          ? { requiresLegalReview: s.requiresLegalReview }
+          : {}),
+      })),
+      status: page.status === 'draft' ? 'draft' : 'published',
+      lastReviewedAt: page.lastReviewedAt || new Date().toISOString().slice(0, 10),
+      version: nextVersion,
+      lawyerReviewNotes: sanitizeTextInput(page.lawyerReviewNotes || '', 1200),
+      requiresLegalReview: Boolean(page.requiresLegalReview),
+      sortOrder: Number(page.sortOrder ?? 1),
+      updatedBy: user?.email || 'admin',
+      updatedAt: serverTimestamp(),
+    });
+
+    if (user) {
+      const logId = makeId('plog');
+      await setDoc(doc(db, 'policy_change_logs', logId), {
+        pageId: id,
+        pageTitle: sanitizeTextInput(page.title, 200),
+        version: nextVersion,
+        changeSummary: sanitizeTextInput(changeSummary, 400) || 'Updated legal content',
+        actorUid: user.uid,
+        actorEmail: user.email || 'admin',
+        createdAt: serverTimestamp(),
+      });
+    }
+    await logAdminActivity('UPDATE', 'legal_page', id, `Updated legal page "${page.title}" (v${nextVersion})`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchPolicyChangeLogs(): Promise<PolicyChangeLog[]> {
+  const path = 'policy_change_logs';
+  try {
+    const snap = await getDocs(
+      query(collection(db, path), orderBy('createdAt', 'desc'), limit(100)),
+    );
+    return snap.docs.map((d) => ({ ...(d.data() as PolicyChangeLog), id: d.id }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchAffiliatePartners(): Promise<AffiliatePartnerConfig[]> {
+  const path = 'affiliate_partners';
+  const defaults = buildDefaultAffiliatePartners();
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(20)));
+    if (snap.empty) {
+      return defaults;
+    }
+    const dbMap = new Map<string, AffiliatePartnerConfig>();
+    for (const d of snap.docs) {
+      const raw = d.data() as AffiliatePartnerConfig;
+      const defMatch = defaults.find((def) => def.id === d.id);
+      dbMap.set(d.id, {
+        ...raw,
+        id: d.id,
+        trackingParamName: raw.trackingParamName ?? defMatch?.trackingParamName ?? '',
+        trackingTagValue: raw.trackingTagValue ?? defMatch?.trackingTagValue ?? '',
+      });
+    }
+    const merged = defaults.map((def) => dbMap.get(def.id) ?? def);
+    for (const [id, item] of dbMap.entries()) {
+      if (!merged.some((m) => m.id === id)) merged.push(item);
+    }
+    return merged;
+  } catch {
+    return defaults;
+  }
+}
+
+export async function saveAffiliatePartner(partner: AffiliatePartnerConfig): Promise<void> {
+  const id = partner.id;
+  const path = `affiliate_partners/${id}`;
+  try {
+    await setDoc(doc(db, 'affiliate_partners', id), {
+      id,
+      platformKey: sanitizeTextInput(partner.platformKey, 60),
+      partnerName: sanitizeTextInput(partner.partnerName, 120),
+      accountStatus: partner.accountStatus,
+      disclosureText: sanitizeTextInput(partner.disclosureText, 1200),
+      approvedDomains: (partner.approvedDomains || [])
+        .map((d) => sanitizeTextInput(d, 120))
+        .filter(Boolean)
+        .slice(0, 20),
+      trackingParamName: sanitizeTextInput(partner.trackingParamName || '', 60),
+      trackingTagValue: sanitizeTextInput(partner.trackingTagValue || '', 120),
+      logoUrl: sanitizeTextInput(partner.logoUrl || '', 1000),
+      logoAuthorised: Boolean(partner.logoAuthorised),
+      linkAndContentRules: sanitizeTextInput(partner.linkAndContentRules || '', 1500),
+      programTermsUrl: sanitizeTextInput(partner.programTermsUrl || '', 1000),
+      privacyPolicyUrl: sanitizeTextInput(partner.privacyPolicyUrl || '', 1000),
+      updatedAt: serverTimestamp(),
+    });
+    await logAdminActivity(
+      'UPDATE',
+      'affiliate_partner',
+      id,
+      `Updated affiliate partner "${partner.partnerName}" (${partner.accountStatus})`,
+    );
+  } catch (error) {
+    recordDatabaseFailure('WRITE', path, error);
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchLegalSettings(): Promise<LegalComplianceSettings> {
+  try {
+    const snap = await getDoc(doc(db, 'legal_settings', 'main'));
+    if (snap.exists()) {
+      return {
+        ...DEFAULT_LEGAL_SETTINGS,
+        ...(snap.data() as Partial<LegalComplianceSettings>),
+      };
+    }
+    return DEFAULT_LEGAL_SETTINGS;
+  } catch {
+    return DEFAULT_LEGAL_SETTINGS;
+  }
+}
+
+export async function saveLegalSettings(settings: LegalComplianceSettings): Promise<void> {
+  const path = 'legal_settings/main';
+  try {
+    await setDoc(doc(db, 'legal_settings', 'main'), {
+      brandName: sanitizeTextInput(settings.brandName, 120),
+      contactEmail: sanitizeTextInput(settings.contactEmail, 200),
+      legalOwnerPlaceholder: sanitizeTextInput(settings.legalOwnerPlaceholder, 240),
+      businessEntityStatus: sanitizeTextInput(settings.businessEntityStatus, 300),
+      registeredAddressPlaceholder: sanitizeTextInput(settings.registeredAddressPlaceholder, 400),
+      phonePlaceholder: sanitizeTextInput(settings.phonePlaceholder, 120),
+      grievanceOfficerPlaceholder: sanitizeTextInput(settings.grievanceOfficerPlaceholder, 300),
+      gstinPanPlaceholder: sanitizeTextInput(settings.gstinPanPlaceholder, 120),
+      amazonRequiredStatement: sanitizeTextInput(settings.amazonRequiredStatement, 400),
+      productPriceNotice: sanitizeTextInput(settings.productPriceNotice, 600),
+      defaultAffiliateLabel: sanitizeTextInput(settings.defaultAffiliateLabel, 200),
+      analyticsConsentRequired: Boolean(settings.analyticsConsentRequired),
+      cookieRetentionDays: Math.min(730, Math.max(1, Number(settings.cookieRetentionDays || 180))),
+      dataRetentionSummary: sanitizeTextInput(settings.dataRetentionSummary, 1000),
+      updatedAt: serverTimestamp(),
+    });
+    await logAdminActivity('UPDATE', 'legal_settings', 'main', 'Updated legal & compliance settings');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function submitGrievanceReport(input: {
+  category: GrievanceCategory;
+  senderName: string;
+  senderEmail: string;
+  orderOrProductRef?: string;
+  message: string;
+  consentAcknowledged: boolean;
+}): Promise<string> {
+  const id = makeId('grv');
+  const referenceNumber = generateComplianceReference('SA-GRV');
+  const path = `grievance_reports/${id}`;
+  const payload: Record<string, unknown> = {
+    id,
+    referenceNumber,
+    category: input.category,
+    senderName: sanitizeTextInput(input.senderName, 120),
+    senderEmail: input.senderEmail.trim().slice(0, 200),
+    orderOrProductRef: sanitizeTextInput(input.orderOrProductRef || '', 160),
+    message: sanitizeTextInput(input.message, 2500),
+    consentAcknowledged: true,
+    status: 'open',
+    adminResponseNote: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (auth.currentUser?.uid) {
+    payload.userId = auth.currentUser.uid;
+  }
+  try {
+    await setDoc(doc(db, 'grievance_reports', id), payload);
+    return referenceNumber;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function fetchGrievanceReports(): Promise<GrievanceReport[]> {
+  const path = 'grievance_reports';
+  try {
+    const snap = await getDocs(
+      query(collection(db, path), orderBy('createdAt', 'desc'), limit(150)),
+    );
+    return snap.docs.map((d) => ({ ...(d.data() as GrievanceReport), id: d.id }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function updateGrievanceReport(
+  id: string,
+  status: GrievanceStatus,
+  adminResponseNote: string,
+): Promise<void> {
+  const path = `grievance_reports/${id}`;
+  try {
+    await updateDoc(doc(db, 'grievance_reports', id), {
+      status,
+      adminResponseNote: sanitizeTextInput(adminResponseNote, 2000),
+      updatedAt: serverTimestamp(),
+    });
+    await logAdminActivity('UPDATE', 'grievance_report', id, `Updated grievance status to ${status}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteGrievanceReport(id: string): Promise<void> {
+  const path = `grievance_reports/${id}`;
+  try {
+    await deleteDoc(doc(db, 'grievance_reports', id));
+    await logAdminActivity('DELETE', 'grievance_report', id, 'Deleted grievance report record');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function submitIpReport(input: {
+  reportType: IpReportType;
+  claimantName: string;
+  claimantEmail: string;
+  affectedUrlOrProduct: string;
+  ownershipDetails: string;
+  requestedAction: 'Remove Content' | 'Update Attribution' | 'Replace Image';
+  goodFaithDeclaration: boolean;
+}): Promise<string> {
+  const id = makeId('ipr');
+  const referenceNumber = generateComplianceReference('SA-IP');
+  const path = `ip_reports/${id}`;
+  try {
+    await setDoc(doc(db, 'ip_reports', id), {
+      id,
+      referenceNumber,
+      reportType: input.reportType,
+      claimantName: sanitizeTextInput(input.claimantName, 120),
+      claimantEmail: input.claimantEmail.trim().slice(0, 200),
+      affectedUrlOrProduct: sanitizeTextInput(input.affectedUrlOrProduct, 500),
+      ownershipDetails: sanitizeTextInput(input.ownershipDetails, 2500),
+      requestedAction: input.requestedAction,
+      goodFaithDeclaration: true,
+      status: 'open',
+      adminResolutionNote: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return referenceNumber;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function fetchIpReports(): Promise<IpInfringementReport[]> {
+  const path = 'ip_reports';
+  try {
+    const snap = await getDocs(
+      query(collection(db, path), orderBy('createdAt', 'desc'), limit(150)),
+    );
+    return snap.docs.map((d) => ({ ...(d.data() as IpInfringementReport), id: d.id }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function updateIpReport(
+  id: string,
+  status: IpReportStatus,
+  adminResolutionNote: string,
+): Promise<void> {
+  const path = `ip_reports/${id}`;
+  try {
+    await updateDoc(doc(db, 'ip_reports', id), {
+      status,
+      adminResolutionNote: sanitizeTextInput(adminResolutionNote, 2000),
+      updatedAt: serverTimestamp(),
+    });
+    await logAdminActivity('UPDATE', 'ip_report', id, `Updated IP report status to ${status}`);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteIpReport(id: string): Promise<void> {
+  const path = `ip_reports/${id}`;
+  try {
+    await deleteDoc(doc(db, 'ip_reports', id));
+    await logAdminActivity('DELETE', 'ip_report', id, 'Deleted IP report record');
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function deleteUserOwnedData(uid: string): Promise<void> {
+  const path = `profiles/${uid}`;
+  try {
+    const [wishSnap, cartSnap] = await Promise.all([
+      getDocs(query(collection(db, 'wishlists', uid, 'items'), limit(200))),
+      getDocs(query(collection(db, 'carts', uid, 'items'), limit(200))),
+    ]);
+
+    const batch = writeBatch(db);
+    for (const d of wishSnap.docs) {
+      batch.delete(d.ref);
+    }
+    for (const d of cartSnap.docs) {
+      batch.delete(d.ref);
+    }
+    batch.delete(doc(db, 'profiles', uid));
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export function getPlatformBadgeLabel(platform: ShoppingPlatform): string {
+  return platform;
+}
+
+// ==========================================
+// VISITOR STYLE COLLECTIONS (PER-USER)
+// ==========================================
+
+export async function fetchUserStyleCollections(uid: string): Promise<UserStyleCollection[]> {
+  const path = `profiles/${uid}/style_collections`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'profiles', uid, 'style_collections'), limit(50)),
+    );
+    return snap.docs.map((d) => ({ ...(d.data() as UserStyleCollection), id: d.id }));
+  } catch (error) {
+    recordDatabaseFailure('LIST', path, error);
+    return [];
+  }
+}
+
+export async function saveUserStyleCollection(
+  uid: string,
+  col: UserStyleCollection,
+  isNew: boolean,
+): Promise<void> {
+  const id = col.id || makeId('scol');
+  const path = `profiles/${uid}/style_collections/${id}`;
+  try {
+    const docRef = doc(db, 'profiles', uid, 'style_collections', id);
+    if (isNew) {
+      await setDoc(docRef, {
+        id,
+        userId: uid,
+        name: sanitizeTextInput(col.name, 80) || 'Untitled Edit',
+        description: sanitizeTextInput(col.description || '', 300),
+        productIds: (col.productIds || []).slice(0, 50),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(docRef, {
+        name: sanitizeTextInput(col.name, 80) || 'Untitled Edit',
+        description: sanitizeTextInput(col.description || '', 300),
+        productIds: (col.productIds || []).slice(0, 50),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    recordDatabaseFailure(isNew ? 'CREATE' : 'UPDATE', path, error);
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteUserStyleCollection(uid: string, collectionId: string): Promise<void> {
+  const path = `profiles/${uid}/style_collections/${collectionId}`;
+  try {
+    await deleteDoc(doc(db, 'profiles', uid, 'style_collections', collectionId));
+  } catch (error) {
+    recordDatabaseFailure('DELETE', path, error);
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// ==========================================
+// ADMIN SECURITY REGISTRY & SYSTEM BACKUPS
+// ==========================================
+
+export async function fetchAdminsRegistry(): Promise<Array<{ uid: string; email: string; createdAt?: unknown }>> {
+  const path = 'admins';
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(50)));
+    return snap.docs.map((d) => ({ ...(d.data() as { uid: string; email: string; createdAt?: unknown }), uid: d.id }));
+  } catch (error) {
+    recordDatabaseFailure('LIST', path, error);
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function addAdminRegistryEntry(uid: string, email: string): Promise<void> {
+  const cleanUid = uid.trim();
+  const cleanEmail = email.trim().toLowerCase();
+  const path = `admins/${cleanUid}`;
+  try {
+    await setDoc(doc(db, 'admins', cleanUid), {
+      uid: cleanUid,
+      email: cleanEmail,
+      createdAt: serverTimestamp(),
+    });
+    await logAdminActivity('GRANT_ADMIN', 'admin', cleanUid, `Granted admin access to ${cleanEmail}`);
+  } catch (error) {
+    recordDatabaseFailure('WRITE', path, error);
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function removeAdminRegistryEntry(uid: string, email: string): Promise<void> {
+  const path = `admins/${uid}`;
+  try {
+    await deleteDoc(doc(db, 'admins', uid));
+    await logAdminActivity('REVOKE_ADMIN', 'admin', uid, `Revoked admin access for ${email}`);
+  } catch (error) {
+    recordDatabaseFailure('DELETE', path, error);
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function buildFullSiteSnapshot(): Promise<SystemBackupRecord['snapshot']> {
+  const [
+    products,
+    categories,
+    collections,
+    banners,
+    legalPages,
+    affiliatePartners,
+    websiteSettings,
+    legalSettings,
+  ] = await Promise.all([
+    fetchAdminProducts(),
+    fetchCategories(true),
+    fetchCollections(true),
+    fetchBanners(true),
+    fetchLegalPages(true),
+    fetchAffiliatePartners(),
+    fetchWebsiteSettings(),
+    fetchLegalSettings(),
+  ]);
+
+  const stripTimestamps = <T extends Record<string, unknown>>(row: T): T => {
+    const clone = { ...row };
+    delete clone.createdAt;
+    delete clone.updatedAt;
+    return clone;
+  };
+
+  return {
+    products: products.map((p) => stripTimestamps(p as unknown as Record<string, unknown>) as unknown as Product),
+    categories: categories.map((c) => stripTimestamps(c as unknown as Record<string, unknown>) as unknown as Category),
+    collections: collections.map((c) => stripTimestamps(c as unknown as Record<string, unknown>) as unknown as Collection),
+    banners: banners.map((b) => stripTimestamps(b as unknown as Record<string, unknown>) as unknown as Banner),
+    legalPages: legalPages.map((l) => stripTimestamps(l as unknown as Record<string, unknown>) as unknown as LegalPageDoc),
+    affiliatePartners: affiliatePartners.map((a) => stripTimestamps(a as unknown as Record<string, unknown>) as unknown as AffiliatePartnerConfig),
+    websiteSettings: stripTimestamps(websiteSettings as unknown as Record<string, unknown>) as unknown as WebsiteSettings,
+    legalSettings: stripTimestamps(legalSettings as unknown as Record<string, unknown>) as unknown as LegalComplianceSettings,
+  };
+}
+
+export async function fetchSystemBackups(): Promise<SystemBackupRecord[]> {
+  const path = 'system_backups';
+  try {
+    const snap = await getDocs(
+      query(collection(db, path), orderBy('createdAt', 'desc'), limit(25)),
+    );
+    return snap.docs.map((d) => ({ ...(d.data() as SystemBackupRecord), id: d.id }));
+  } catch (error) {
+    recordDatabaseFailure('LIST', path, error);
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function createSystemBackup(
+  label: string,
+  checksum: string,
+  snapshot: SystemBackupRecord['snapshot'],
+): Promise<string> {
+  const id = makeId('bkp');
+  const path = `system_backups/${id}`;
+  const actorEmail = auth.currentUser?.email || 'admin@styleaura.local';
+  try {
+    await setDoc(doc(db, 'system_backups', id), {
+      id,
+      label: sanitizeTextInput(label, 120) || `Snapshot ${new Date().toISOString().slice(0, 10)}`,
+      checksum: sanitizeTextInput(checksum, 128),
+      createdBy: sanitizeTextInput(actorEmail, 200),
+      counts: {
+        products: snapshot.products.length,
+        categories: snapshot.categories.length,
+        collections: snapshot.collections.length,
+        banners: snapshot.banners.length,
+        legalPages: snapshot.legalPages.length,
+        affiliatePartners: snapshot.affiliatePartners.length,
+      },
+      snapshot,
+      createdAt: serverTimestamp(),
+    });
+    await logAdminActivity(
+      'BACKUP_CREATE',
+      'system_backup',
+      id,
+      `Created recovery backup "${label}" (${snapshot.products.length} products)`,
+    );
+    return id;
+  } catch (error) {
+    recordDatabaseFailure('CREATE', path, error);
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function deleteSystemBackup(id: string, label: string): Promise<void> {
+  const path = `system_backups/${id}`;
+  try {
+    await deleteDoc(doc(db, 'system_backups', id));
+    await logAdminActivity('BACKUP_DELETE', 'system_backup', id, `Deleted backup "${label}"`);
+  } catch (error) {
+    recordDatabaseFailure('DELETE', path, error);
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function restoreSnapshotToFirestore(
+  snapshot: SystemBackupRecord['snapshot'],
+): Promise<{ restoredProducts: number; restoredCategories: number }> {
+  const path = 'catalog-restore';
+  try {
+    const batch = writeBatch(db);
+    for (const cat of snapshot.categories) {
+      if (!cat.id) continue;
+      batch.set(doc(db, 'categories', cat.id), {
+        ...cat,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    for (const prod of snapshot.products) {
+      if (!prod.id) continue;
+      batch.set(doc(db, 'products', prod.id), {
+        ...prod,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    for (const col of snapshot.collections) {
+      if (!col.id) continue;
+      batch.set(doc(db, 'collections', col.id), {
+        ...col,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    for (const ban of snapshot.banners) {
+      if (!ban.id) continue;
+      batch.set(doc(db, 'banners', ban.id), {
+        ...ban,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    await logAdminActivity(
+      'BACKUP_RESTORE',
+      'catalog',
+      'restore',
+      `Restored ${snapshot.products.length} products and ${snapshot.categories.length} categories from verified snapshot`,
+    );
+    return {
+      restoredProducts: snapshot.products.length,
+      restoredCategories: snapshot.categories.length,
+    };
+  } catch (error) {
+    recordDatabaseFailure('RESTORE', path, error);
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
