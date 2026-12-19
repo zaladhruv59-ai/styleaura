@@ -225,19 +225,164 @@ export function filterAndSortProducts(
       return scoreB - scoreA;
     }
     if (sortBy === 'newest') {
-      const tA = getTimestampMillis(a.createdAt);
-      const tB = getTimestampMillis(b.createdAt);
-      return tB - tA;
+      const tA = getTimestampMillis(a.createdAt) || getTimestampMillis(a.updatedAt);
+      const tB = getTimestampMillis(b.createdAt) || getTimestampMillis(b.updatedAt);
+      if (tB !== tA) return tB - tA;
+      return b.id.localeCompare(a.id);
     }
-    // featured default: featured first, then trending, then popularity
+    // featured default: featured first, then trending, then popularity, then newest
     const featDiff = Number(b.isFeatured) - Number(a.isFeatured);
     if (featDiff !== 0) return featDiff;
     const trendDiff = Number(b.isTrending) - Number(a.isTrending);
     if (trendDiff !== 0) return trendDiff;
-    return (b.clickCount ?? 0) - (a.clickCount ?? 0);
+    const clickDiff = (b.clickCount ?? 0) - (a.clickCount ?? 0);
+    if (clickDiff !== 0) return clickDiff;
+    const tA = getTimestampMillis(a.updatedAt) || getTimestampMillis(a.createdAt);
+    const tB = getTimestampMillis(b.updatedAt) || getTimestampMillis(b.createdAt);
+    if (tB !== tA) return tB - tA;
+    return b.id.localeCompare(a.id);
   });
 
   return sorted;
+}
+
+export function sortProductsNewestFirst(products: Product[]): Product[] {
+  return [...products].sort((a, b) => {
+    const tA = getTimestampMillis(a.updatedAt) || getTimestampMillis(a.createdAt);
+    const tB = getTimestampMillis(b.updatedAt) || getTimestampMillis(b.createdAt);
+    if (tB !== tA) return tB - tA;
+    return b.id.localeCompare(a.id);
+  });
+}
+
+export const MAX_PRODUCT_GALLERY_IMAGES = 12;
+export const MAX_PRODUCT_SPECIFICATIONS = 30;
+export const MAX_PRODUCT_VARIANTS = 20;
+export const MAX_PRODUCT_RETAILER_OFFERS = 6;
+
+const VALID_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+
+export function validateProductPayloadForSave(product: {
+  name: string;
+  slug: string;
+  description?: string;
+  categoryId: string;
+  categorySlug: string;
+  categoryName?: string;
+  subcategory?: string;
+  brand?: string;
+  currentPrice: number;
+  originalPrice?: number;
+  rating?: number;
+  reviewCount?: number;
+  mainImageUrl: string;
+  mainThumbnailUrl?: string;
+  galleryImages?: Array<{ url: string; thumbnailUrl?: string; alt?: string }>;
+  specifications?: Array<{ label: string; value: string }>;
+  variants?: Array<{ name: string; options: string[] }>;
+  affiliateUrl: string;
+  retailerOffers?: Array<{ affiliateUrl: string; currentPrice: number }>;
+  modelUrl?: string;
+}): { valid: boolean; error?: string } {
+  const name = product.name.trim();
+  if (!name || name.length > 200) {
+    return { valid: false, error: 'Product name must be between 1 and 200 characters.' };
+  }
+  const slug = product.slug.trim();
+  if (!slug || slug.length > 220) {
+    return { valid: false, error: 'URL slug must be between 1 and 220 characters.' };
+  }
+  if ((product.description ?? '').trim().length > 4000) {
+    return { valid: false, error: 'Description cannot exceed 4,000 characters.' };
+  }
+  if (!VALID_ID_PATTERN.test(product.categoryId)) {
+    return { valid: false, error: 'Please select a valid category before saving.' };
+  }
+  if (!product.categorySlug.trim() || product.categorySlug.trim().length > 120) {
+    return { valid: false, error: 'Selected category has an invalid slug.' };
+  }
+  if ((product.categoryName ?? '').length > 120 || (product.subcategory ?? '').length > 120 || (product.brand ?? '').length > 120) {
+    return { valid: false, error: 'Category, subcategory, and brand must be 120 characters or fewer.' };
+  }
+  if (!Number.isFinite(product.currentPrice) || product.currentPrice < 0) {
+    return { valid: false, error: 'Please enter a valid non-negative price.' };
+  }
+  if (product.originalPrice !== undefined && (!Number.isFinite(product.originalPrice) || product.originalPrice < 0)) {
+    return { valid: false, error: 'Original price must be a valid non-negative number.' };
+  }
+  if (product.rating !== undefined && (!Number.isFinite(product.rating) || product.rating < 0 || product.rating > 5)) {
+    return { valid: false, error: 'Rating must be between 0 and 5.' };
+  }
+  if (product.reviewCount !== undefined && (!Number.isFinite(product.reviewCount) || product.reviewCount < 0)) {
+    return { valid: false, error: 'Review count must be 0 or greater.' };
+  }
+  if (!isValidPersistedImageUrl(product.mainImageUrl)) {
+    return { valid: false, error: 'Please upload a main product photograph.' };
+  }
+  if (product.mainImageUrl.trim().length > 1000) {
+    return { valid: false, error: 'Main product image URL exceeds the 1,000-character limit.' };
+  }
+  if ((product.mainThumbnailUrl ?? '').trim().length > 1000) {
+    return { valid: false, error: 'Main thumbnail URL exceeds the 1,000-character limit.' };
+  }
+  const gallery = product.galleryImages ?? [];
+  if (gallery.length > MAX_PRODUCT_GALLERY_IMAGES) {
+    return {
+      valid: false,
+      error: `You can attach up to ${MAX_PRODUCT_GALLERY_IMAGES} gallery images per product.`,
+    };
+  }
+  if (gallery.some((img) => !isValidPersistedImageUrl(img.url) || img.url.trim().length > 1000)) {
+    return { valid: false, error: 'One or more gallery images have an invalid or overly long URL.' };
+  }
+  if ((product.specifications ?? []).length > MAX_PRODUCT_SPECIFICATIONS) {
+    return { valid: false, error: `Maximum of ${MAX_PRODUCT_SPECIFICATIONS} specifications allowed.` };
+  }
+  if ((product.variants ?? []).length > MAX_PRODUCT_VARIANTS) {
+    return { valid: false, error: `Maximum of ${MAX_PRODUCT_VARIANTS} variants allowed.` };
+  }
+  if ((product.retailerOffers ?? []).length > MAX_PRODUCT_RETAILER_OFFERS) {
+    return { valid: false, error: `Maximum of ${MAX_PRODUCT_RETAILER_OFFERS} additional retailer offers allowed.` };
+  }
+  const affUrl = product.affiliateUrl.trim();
+  if (affUrl.length < 8 || affUrl.length > 1500) {
+    return { valid: false, error: 'Primary affiliate URL must be between 8 and 1,500 characters.' };
+  }
+  if ((product.modelUrl ?? '').trim().length > 1000) {
+    return { valid: false, error: '3D model URL cannot exceed 1,000 characters.' };
+  }
+  return { valid: true };
+}
+
+export function formatFirestoreErrorMessage(err: unknown, fallback = 'Failed to save changes.'): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  if (!raw) return fallback;
+
+  let detail = raw;
+  let path = '';
+  try {
+    const parsed = JSON.parse(raw) as { error?: string; path?: string | null };
+    if (parsed && typeof parsed.error === 'string') {
+      detail = parsed.error;
+      path = typeof parsed.path === 'string' ? parsed.path : '';
+    }
+  } catch {
+    // Plain error message
+  }
+
+  const lower = detail.toLowerCase();
+  if (lower.includes('missing or insufficient permissions') || lower.includes('permission-denied')) {
+    return path
+      ? `Permission denied for ${path}. Make sure you are signed in with a verified admin account and that every field is valid.`
+      : 'Permission denied. Make sure you are signed in with a verified admin account and that every field is valid.';
+  }
+  if (lower.includes('client is offline') || lower.includes('unavailable')) {
+    return 'Database connection unavailable right now. Check your internet connection and try again.';
+  }
+  if (lower.includes('requires an index') || lower.includes('failed-precondition')) {
+    return 'A Firestore query index is missing or building. Wait a moment or deploy firestore.indexes.json.';
+  }
+  return detail;
 }
 
 export function getTimestampMillis(ts: unknown): number {

@@ -62,7 +62,15 @@ import {
   generateComplianceReference,
   sanitizeTextInput,
 } from '../utils/compliance';
-import { isValidPersistedImageUrl } from '../utils/catalog';
+import {
+  isValidPersistedImageUrl,
+  MAX_PRODUCT_GALLERY_IMAGES,
+  MAX_PRODUCT_RETAILER_OFFERS,
+  MAX_PRODUCT_SPECIFICATIONS,
+  MAX_PRODUCT_VARIANTS,
+  sortProductsNewestFirst,
+  validateProductPayloadForSave,
+} from '../utils/catalog';
 import {
   chunkOperations,
   clampPageSize,
@@ -229,7 +237,8 @@ export async function fetchPublishedProducts(includeDrafts = false): Promise<Pro
     if (snap.empty && !includeDrafts) {
       return SEED_PRODUCTS;
     }
-    return snap.docs.map((d) => ({ ...(d.data() as Product), id: d.id }));
+    const mapped = snap.docs.map((d) => ({ ...(d.data() as Product), id: d.id }));
+    return sortProductsNewestFirst(mapped);
   } catch (error) {
     recordDatabaseFailure('LIST', path, error);
     if (includeDrafts) {
@@ -288,7 +297,7 @@ export async function fetchAdminProducts(maxDocs = 250): Promise<Product[]> {
       [orderBy('updatedAt', 'desc'), orderBy(documentId(), 'desc'), limit(maxDocs)],
       [limit(maxDocs)],
     );
-    return snap.docs.map((d) => ({ ...(d.data() as Product), id: d.id }));
+    return sortProductsNewestFirst(snap.docs.map((d) => ({ ...(d.data() as Product), id: d.id })));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -639,47 +648,110 @@ export async function saveProduct(
   if (!isValidPersistedImageUrl(product.mainImageUrl)) {
     throw new Error('A valid uploaded main product photograph URL is required before saving.');
   }
+  const cleanGallery = (product.galleryImages || [])
+    .filter((img) => img && isValidPersistedImageUrl(img.url))
+    .slice(0, MAX_PRODUCT_GALLERY_IMAGES)
+    .map((img) => ({
+      url: img.url.trim(),
+      thumbnailUrl:
+        img.thumbnailUrl && isValidPersistedImageUrl(img.thumbnailUrl)
+          ? img.thumbnailUrl.trim()
+          : img.url.trim(),
+      alt: sanitizeTextInput(img.alt || product.name, 160),
+    }));
+  const cleanSpecs = (product.specifications || [])
+    .filter((s) => s && s.label.trim() && s.value.trim())
+    .slice(0, MAX_PRODUCT_SPECIFICATIONS)
+    .map((s) => ({
+      label: sanitizeTextInput(s.label, 120),
+      value: sanitizeTextInput(s.value, 300),
+    }));
+  const cleanVariants = (product.variants || [])
+    .filter((v) => v && v.name.trim() && Array.isArray(v.options) && v.options.length > 0)
+    .slice(0, MAX_PRODUCT_VARIANTS)
+    .map((v) => ({
+      name: sanitizeTextInput(v.name, 80),
+      options: v.options.map((o) => sanitizeTextInput(o, 60)).filter(Boolean).slice(0, 20),
+    }))
+    .filter((v) => v.options.length > 0);
+  const sanitizedOffers = (product.retailerOffers || [])
+    .filter(
+      (o) =>
+        o &&
+        (o.platform === 'Amazon' || o.platform === 'Flipkart' || o.platform === 'Meesho') &&
+        typeof o.affiliateUrl === 'string' &&
+        o.affiliateUrl.trim().length >= 8 &&
+        o.affiliateUrl.trim().length <= 1500 &&
+        typeof o.currentPrice === 'number' &&
+        Number.isFinite(o.currentPrice) &&
+        o.currentPrice >= 0,
+    )
+    .slice(0, MAX_PRODUCT_RETAILER_OFFERS)
+    .map((o) => ({
+      platform: o.platform,
+      affiliateUrl: o.affiliateUrl.trim(),
+      currentPrice: Number(o.currentPrice),
+      ...(typeof o.originalPrice === 'number' && Number.isFinite(o.originalPrice) && o.originalPrice > 0
+        ? { originalPrice: Number(o.originalPrice) }
+        : {}),
+      ...(o.note ? { note: sanitizeTextInput(o.note, 120) } : {}),
+    }));
+
+  const payloadCheck = validateProductPayloadForSave({
+    name: product.name,
+    slug: product.slug,
+    description: product.description,
+    categoryId: product.categoryId,
+    categorySlug: product.categorySlug,
+    categoryName: product.categoryName,
+    subcategory: product.subcategory,
+    brand: product.brand,
+    currentPrice: Number(product.currentPrice),
+    originalPrice:
+      typeof product.originalPrice === 'number' && product.originalPrice > 0
+        ? product.originalPrice
+        : undefined,
+    rating:
+      typeof product.rating === 'number' && product.rating > 0
+        ? product.rating
+        : undefined,
+    reviewCount:
+      typeof product.reviewCount === 'number' && product.reviewCount >= 0
+        ? product.reviewCount
+        : undefined,
+    mainImageUrl: product.mainImageUrl.trim(),
+    mainThumbnailUrl: (product.mainThumbnailUrl || product.mainImageUrl).trim(),
+    galleryImages: cleanGallery,
+    specifications: cleanSpecs,
+    variants: cleanVariants,
+    affiliateUrl: product.affiliateUrl.trim(),
+    retailerOffers: sanitizedOffers,
+    modelUrl: (product.modelUrl || '').trim(),
+  });
+  if (!payloadCheck.valid) {
+    throw new Error(payloadCheck.error || 'Product details are invalid.');
+  }
+
   const id = existingId || makeId('prod');
   const path = `products/${id}`;
   try {
-    const sanitizedOffers = (product.retailerOffers || [])
-      .filter(
-        (o) =>
-          o &&
-          (o.platform === 'Amazon' || o.platform === 'Flipkart' || o.platform === 'Meesho') &&
-          typeof o.affiliateUrl === 'string' &&
-          o.affiliateUrl.trim().length >= 8 &&
-          typeof o.currentPrice === 'number' &&
-          o.currentPrice >= 0,
-      )
-      .slice(0, 6)
-      .map((o) => ({
-        platform: o.platform,
-        affiliateUrl: o.affiliateUrl.trim(),
-        currentPrice: Number(o.currentPrice),
-        ...(typeof o.originalPrice === 'number' && o.originalPrice > 0
-          ? { originalPrice: Number(o.originalPrice) }
-          : {}),
-        ...(o.note ? { note: sanitizeTextInput(o.note, 120) } : {}),
-      }));
-
     const basePayload: Record<string, unknown> = {
       id,
       name: product.name.trim(),
       slug: product.slug.trim(),
       description: product.description.trim(),
       categoryId: product.categoryId,
-      categorySlug: product.categorySlug,
-      categoryName: product.categoryName || '',
-      subcategory: product.subcategory || '',
-      brand: product.brand || '',
+      categorySlug: product.categorySlug.trim(),
+      categoryName: (product.categoryName || '').trim().slice(0, 120),
+      subcategory: (product.subcategory || '').trim().slice(0, 120),
+      brand: (product.brand || '').trim().slice(0, 120),
       platform: product.platform,
       currentPrice: Number(product.currentPrice),
-      mainImageUrl: product.mainImageUrl,
-      mainThumbnailUrl: product.mainThumbnailUrl || product.mainImageUrl,
-      galleryImages: product.galleryImages || [],
-      specifications: product.specifications || [],
-      variants: product.variants || [],
+      mainImageUrl: product.mainImageUrl.trim(),
+      mainThumbnailUrl: (product.mainThumbnailUrl || product.mainImageUrl).trim(),
+      galleryImages: cleanGallery,
+      specifications: cleanSpecs,
+      variants: cleanVariants,
       affiliateUrl: product.affiliateUrl.trim(),
       retailerOffers: sanitizedOffers,
       lastPriceVerifiedAt:
@@ -688,15 +760,19 @@ export async function saveProduct(
       status: product.status,
       isFeatured: Boolean(product.isFeatured),
       isTrending: Boolean(product.isTrending),
-      modelShape: product.modelShape || 'device',
+      modelShape: (product.modelShape || 'device').trim().slice(0, 40),
       modelUrl: (product.modelUrl || '').trim(),
-      clickCount: product.clickCount ?? 0,
-      affiliateClickCount: product.affiliateClickCount ?? 0,
       updatedAt: serverTimestamp(),
     };
 
     const batch = writeBatch(db);
     if (existingId) {
+      if (typeof product.clickCount === 'number' && product.clickCount >= 0) {
+        basePayload.clickCount = product.clickCount;
+      }
+      if (typeof product.affiliateClickCount === 'number' && product.affiliateClickCount >= 0) {
+        basePayload.affiliateClickCount = product.affiliateClickCount;
+      }
       basePayload.originalPrice =
         typeof product.originalPrice === 'number' && product.originalPrice > 0
           ? product.originalPrice
@@ -723,6 +799,8 @@ export async function saveProduct(
         `Updated product "${product.name}"`,
       );
     } else {
+      basePayload.clickCount = product.clickCount ?? 0;
+      basePayload.affiliateClickCount = product.affiliateClickCount ?? 0;
       if (typeof product.originalPrice === 'number' && product.originalPrice > 0) {
         basePayload.originalPrice = product.originalPrice;
       }

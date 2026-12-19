@@ -56,7 +56,7 @@ function formatTimestamp(ts: unknown): string | null {
 
 export function ProductDetailPage() {
   const { slug } = useParams<{ slug: string }>();
-  const { user } = useAuth();
+  const { user, isAdmin } = useAuth();
   const {
     products,
     legalSettings,
@@ -100,7 +100,7 @@ export function ProductDetailPage() {
 
     void (async () => {
       const localMatch = products.find((p) => p.slug === slug);
-      const loaded = localMatch || (await fetchProductBySlug(slug));
+      const loaded = localMatch || (await fetchProductBySlug(slug, isAdmin));
       if (cancelled) return;
       setProduct(loaded);
       setLoading(false);
@@ -124,7 +124,7 @@ export function ProductDetailPage() {
     return () => {
       cancelled = true;
     };
-  }, [slug, products, legalSettings.analyticsConsentRequired]);
+  }, [slug, products, isAdmin, legalSettings.analyticsConsentRequired]);
 
   const gallery = useMemo(() => {
     if (!product) return [];

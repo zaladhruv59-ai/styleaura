@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { Edit, Plus, Search, Trash2, Wrench } from 'lucide-react';
+import { Link, useLocation } from 'react-router-dom';
+import { CheckCircle2, Edit, ExternalLink, Plus, Search, Trash2, Wrench } from 'lucide-react';
 import { SafeImage } from '../../components/ui/SafeImage';
 import { useStore } from '../../contexts/StoreContext';
 import {
@@ -15,6 +15,17 @@ import { formatINR } from '../../utils/catalog';
 import { AdminLayout } from './AdminLayout';
 
 export function AdminProductsPage() {
+  const location = useLocation();
+  const savedNotice = (
+    location.state as {
+      savedProduct?: {
+        name: string;
+        slug: string;
+        status: 'published' | 'draft';
+        isEditing?: boolean;
+      };
+    } | null
+  )?.savedProduct;
   const { refreshCatalog } = useStore();
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
@@ -130,6 +141,31 @@ export function AdminProductsPage() {
             className="w-full pl-10 pr-4 py-2.5 rounded-lg bg-white border border-black/10 text-sm text-[#111111]"
           />
         </div>
+
+        {savedNotice && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800"
+          >
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+              <span>
+                <strong>{savedNotice.name}</strong> was{' '}
+                {savedNotice.isEditing ? 'updated' : 'created'} as{' '}
+                <strong>{savedNotice.status}</strong>.
+              </span>
+            </div>
+            {savedNotice.status === 'published' && (
+              <Link
+                to={`/products/${savedNotice.slug}`}
+                className="inline-flex items-center gap-1 font-semibold text-emerald-900 underline hover:text-[#FF5532]"
+              >
+                <span>View on Storefront</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </Link>
+            )}
+          </div>
+        )}
 
         {error && (
           <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">

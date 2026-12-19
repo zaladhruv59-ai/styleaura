@@ -5,7 +5,7 @@ import {
   buildImageKitAuthPayload,
   createImageKitUploadSignature,
   getImageKitServerConfig,
-} from '../../api/_lib/imagekitAuth';
+} from '../../api/_lib/imagekitAuth.js';
 import {
   buildImageKitSrcSet,
   buildOptimizedImageKitUrl,

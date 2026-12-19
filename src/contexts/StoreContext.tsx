@@ -3,6 +3,7 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from 'react';
 import { useAuth } from './AuthContext';
@@ -52,7 +53,7 @@ const COMPARE_KEY = 'aetheria_compare_ids_v1';
 const USER_COLLECTIONS_KEY = 'styleaura_user_collections_v1';
 const CATALOG_CACHE_KEY = 'styleaura_catalog_cache_v1';
 const CATALOG_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-const CATALOG_REVALIDATE_MS = 5 * 60 * 1000;
+const CATALOG_VISIBILITY_REVALIDATE_MS = 15 * 1000;
 
 interface CachedStorefrontPayload {
   cachedAt: number;
@@ -152,9 +153,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const { authReady, user } = useAuth();
   const [initialCache] = useState<CachedStorefrontPayload | null>(() => readCatalogCache());
   const [loading, setLoading] = useState<boolean>(() => !initialCache);
-  const [syncing, setSyncing] = useState<boolean>(() =>
-    !isFreshCacheTimestamp(initialCache?.cachedAt, Date.now(), CATALOG_REVALIDATE_MS),
-  );
+  const [syncing, setSyncing] = useState<boolean>(true);
   const [products, setProducts] = useState<Product[]>(() => initialCache?.products ?? []);
   const [categories, setCategories] = useState<Category[]>(() => initialCache?.categories ?? []);
   const [collections, setCollections] = useState<Collection[]>(() => initialCache?.collections ?? []);
@@ -185,7 +184,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   );
   const [cartDrawerOpen, setCartDrawerOpen] = useState(false);
 
+  const refreshSeqRef = useRef(0);
+  const lastSyncAtRef = useRef<number>(0);
+
   const refreshCatalog = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     setSyncing(true);
     try {
       const [prods, cats, cols, bans, siteSettings, legalDocs, legalCfg, partners] =
@@ -199,6 +202,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           fetchLegalSettings(),
           fetchAffiliatePartners(),
         ]);
+      if (seq !== refreshSeqRef.current) return;
+      lastSyncAtRef.current = Date.now();
       setProducts(prods);
       setCategories(cats);
       setCollections(cols);
@@ -218,18 +223,48 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         affiliatePartners: partners,
       });
     } finally {
-      setLoading(false);
-      setSyncing(false);
+      if (seq === refreshSeqRef.current) {
+        setLoading(false);
+        setSyncing(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (isFreshCacheTimestamp(initialCache?.cachedAt, Date.now(), CATALOG_REVALIDATE_MS)) {
-      setSyncing(false);
-      return;
-    }
     void refreshCatalog();
-  }, [initialCache, refreshCatalog]);
+  }, [refreshCatalog]);
+
+  useEffect(() => {
+    const handleStorage = (evt: StorageEvent) => {
+      if (evt.key !== CATALOG_CACHE_KEY || !evt.newValue) return;
+      const fresh = readCatalogCache();
+      if (!fresh) return;
+      lastSyncAtRef.current = fresh.cachedAt;
+      setProducts(fresh.products);
+      setCategories(fresh.categories);
+      setCollections(fresh.collections);
+      setBanners(fresh.banners);
+      setSettings(fresh.settings);
+      setLegalPages(fresh.legalPages);
+      setLegalSettings(fresh.legalSettings);
+      setAffiliatePartners(fresh.affiliatePartners);
+      setLoading(false);
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (!isFreshCacheTimestamp(lastSyncAtRef.current, Date.now(), CATALOG_VISIBILITY_REVALIDATE_MS)) {
+        void refreshCatalog();
+      }
+    };
+
+    window.addEventListener('storage', handleStorage);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('storage', handleStorage);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [refreshCatalog]);
 
   useEffect(() => {
     if (!authReady) return;

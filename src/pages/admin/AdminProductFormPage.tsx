@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertCircle,
   CheckCircle2,
@@ -33,10 +33,13 @@ import type {
 import { applyAffiliateTagToUrl } from '../../utils/affiliateTools';
 import {
   calculateDiscountPercent,
+  formatFirestoreErrorMessage,
   isValidPersistedImageUrl,
+  MAX_PRODUCT_GALLERY_IMAGES,
   slugify,
   validateAffiliateUrl,
   validateImageUploadFile,
+  validateProductPayloadForSave,
 } from '../../utils/catalog';
 import { AdminLayout } from './AdminLayout';
 
@@ -94,6 +97,14 @@ export function AdminProductFormPage() {
   const mainPreviewObjectUrlRef = useRef<string | null>(null);
   const initialSavedImageUrlRef = useRef<string | null>(null);
   const replacedSavedImageRef = useRef<string | null>(null);
+  const errorAlertRef = useRef<HTMLDivElement | null>(null);
+
+  const reportError = useCallback((msg: string) => {
+    setError(msg);
+    requestAnimationFrame(() => {
+      errorAlertRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  }, []);
 
   const clearLocalMainPreview = useCallback(() => {
     if (mainPreviewObjectUrlRef.current) {
@@ -267,26 +278,43 @@ export function AdminProductFormPage() {
     e.target.value = '';
     if (files.length === 0) return;
 
-    for (const f of files) {
+    const remainingSlots = MAX_PRODUCT_GALLERY_IMAGES - galleryImages.length;
+    if (remainingSlots <= 0) {
+      const msg = `Gallery limit reached (${MAX_PRODUCT_GALLERY_IMAGES} images max). Remove an image to add another.`;
+      setGalleryError(msg);
+      reportError(msg);
+      return;
+    }
+
+    const filesToUpload = files.slice(0, remainingSlots);
+    if (files.length > remainingSlots) {
+      setGalleryError(
+        `Only ${remainingSlots} more gallery image${remainingSlots === 1 ? '' : 's'} can be added (max ${MAX_PRODUCT_GALLERY_IMAGES}).`,
+      );
+    }
+
+    for (const f of filesToUpload) {
       const check = validateImageUploadFile(f);
       if (!check.valid) {
         const msg = `${f.name}: ${check.error || 'Unsupported file.'}`;
         setGalleryError(msg);
-        setError(msg);
+        reportError(msg);
         return;
       }
     }
 
     setError('');
-    setGalleryError('');
+    if (files.length <= remainingSlots) {
+      setGalleryError('');
+    }
     setUploadingGallery(true);
     setGalleryUploadProgress(5);
     try {
       const uploadedList: ProductImageItem[] = [];
-      for (let i = 0; i < files.length; i++) {
-        const f = files[i];
+      for (let i = 0; i < filesToUpload.length; i++) {
+        const f = filesToUpload[i];
         const res = await uploadProductImage(f, 'product-gallery', (pct) => {
-          const overall = Math.round(((i + pct / 100) / files.length) * 100);
+          const overall = Math.round(((i + pct / 100) / filesToUpload.length) * 100);
           setGalleryUploadProgress(overall);
         });
         if (!isValidPersistedImageUrl(res.url)) {
@@ -300,12 +328,12 @@ export function AdminProductFormPage() {
           alt: name || f.name,
         });
       }
-      setGalleryImages((prev) => [...prev, ...uploadedList]);
+      setGalleryImages((prev) => [...prev, ...uploadedList].slice(0, MAX_PRODUCT_GALLERY_IMAGES));
       setGalleryUploadProgress(100);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gallery upload failed.';
       setGalleryError(msg);
-      setError(msg);
+      reportError(msg);
     } finally {
       setUploadingGallery(false);
     }
@@ -354,12 +382,12 @@ export function AdminProductFormPage() {
     if (loadingProduct) return;
 
     if (uploadingMain || uploadingGallery) {
-      setError('Please wait for image upload to finish before saving.');
+      reportError('Please wait for image upload to finish before saving.');
       return;
     }
 
     if (!name.trim()) {
-      setError('Product name is required.');
+      reportError('Product name is required.');
       return;
     }
 
@@ -367,7 +395,7 @@ export function AdminProductFormPage() {
       const msg = mainUploadError || 'Please upload a main product photograph.';
       setMainUploadStatus('error');
       setMainUploadError(msg);
-      setError(msg);
+      reportError(msg);
       return;
     }
 
@@ -375,19 +403,21 @@ export function AdminProductFormPage() {
 
     const urlCheck = validateAffiliateUrl(affiliateUrl);
     if (!urlCheck.valid || !urlCheck.normalized) {
-      setError(urlCheck.error || 'Invalid affiliate URL.');
+      reportError(urlCheck.error || 'Invalid affiliate URL.');
       return;
     }
     const cat = categories.find((c) => c.id === categoryId) || categories[0];
     if (!cat) {
-      setError('Please create at least one category before saving products.');
+      reportError('Please create at least one category in Admin Categories before saving products.');
       return;
     }
 
     const curr = Number(currentPrice);
     const orig = originalPrice ? Number(originalPrice) : undefined;
-    if (Number.isNaN(curr) || curr < 0) {
-      setError('Please enter a valid price.');
+    const parsedRating = rating ? Number(rating) : undefined;
+    const parsedReviewCount = reviewCount ? Number(reviewCount) : 0;
+    if (!Number.isFinite(curr) || curr < 0) {
+      reportError('Please enter a valid price.');
       return;
     }
 
@@ -397,7 +427,7 @@ export function AdminProductFormPage() {
       if (!offer.affiliateUrl.trim()) continue;
       const check = validateAffiliateUrl(offer.affiliateUrl);
       if (!check.valid || !check.normalized) {
-        setError(`Additional Retailer Offer #${i + 1}: ${check.error || 'Invalid URL'}`);
+        reportError(`Additional Retailer Offer #${i + 1}: ${check.error || 'Invalid URL'}`);
         return;
       }
       cleanedOffers.push({
@@ -415,13 +445,44 @@ export function AdminProductFormPage() {
     const persistedMainThumbnailUrl = isValidPersistedImageUrl(mainThumbnailUrl)
       ? mainThumbnailUrl.trim()
       : persistedMainImageUrl;
+    const finalSlug = (slug.trim() || slugify(name)).slice(0, 200);
+    const validGallery = galleryImages.filter((g) => isValidPersistedImageUrl(g.url));
+    const validSpecs = specifications.filter((s) => s.label.trim() && s.value.trim());
+    const validVariants = variants.filter((v) => v.name.trim() && v.options.length > 0);
+
+    const payloadCheck = validateProductPayloadForSave({
+      name: name.trim(),
+      slug: finalSlug,
+      description: description.trim(),
+      categoryId: cat.id,
+      categorySlug: cat.slug,
+      categoryName: cat.name,
+      subcategory: subcategory.trim(),
+      brand: brand.trim(),
+      currentPrice: curr,
+      originalPrice: orig,
+      rating: parsedRating,
+      reviewCount: parsedReviewCount,
+      mainImageUrl: persistedMainImageUrl,
+      mainThumbnailUrl: persistedMainThumbnailUrl,
+      galleryImages: validGallery,
+      specifications: validSpecs,
+      variants: validVariants,
+      affiliateUrl: urlCheck.normalized,
+      retailerOffers: cleanedOffers,
+      modelUrl: modelUrl.trim(),
+    });
+    if (!payloadCheck.valid) {
+      reportError(payloadCheck.error || 'Please review the product fields before saving.');
+      return;
+    }
 
     setSaving(true);
     try {
       await saveProduct(
         {
           name: name.trim(),
-          slug: (slug.trim() || slugify(name)).slice(0, 200),
+          slug: finalSlug,
           description: description.trim(),
           categoryId: cat.id,
           categorySlug: cat.slug,
@@ -432,13 +493,13 @@ export function AdminProductFormPage() {
           currentPrice: curr,
           originalPrice: orig,
           discountPercent: calculateDiscountPercent(curr, orig),
-          rating: rating ? Number(rating) : undefined,
-          reviewCount: reviewCount ? Number(reviewCount) : 0,
+          rating: parsedRating,
+          reviewCount: parsedReviewCount,
           mainImageUrl: persistedMainImageUrl,
           mainThumbnailUrl: persistedMainThumbnailUrl,
-          galleryImages: galleryImages.filter((g) => isValidPersistedImageUrl(g.url)),
-          specifications: specifications.filter((s) => s.label.trim() && s.value.trim()),
-          variants: variants.filter((v) => v.name.trim() && v.options.length > 0),
+          galleryImages: validGallery,
+          specifications: validSpecs,
+          variants: validVariants,
           affiliateUrl: urlCheck.normalized,
           retailerOffers: cleanedOffers,
           lastPriceVerifiedAt:
@@ -458,9 +519,18 @@ export function AdminProductFormPage() {
         replacedSavedImageRef.current = null;
       }
       await refreshCatalog();
-      navigate('/admin/products');
+      navigate('/admin/products', {
+        state: {
+          savedProduct: {
+            name: name.trim(),
+            slug: finalSlug,
+            status,
+            isEditing,
+          },
+        },
+      });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save product.');
+      reportError(formatFirestoreErrorMessage(err, 'Failed to save product.'));
     } finally {
       setSaving(false);
     }
@@ -494,8 +564,13 @@ export function AdminProductFormPage() {
         </div>
 
         {error && (
-          <div className="p-3.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
-            {error}
+          <div
+            ref={errorAlertRef}
+            role="alert"
+            className="flex items-start gap-2.5 p-3.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{error}</span>
           </div>
         )}
 
@@ -555,18 +630,30 @@ export function AdminProductFormPage() {
                 <label htmlFor="p-cat" className="block text-xs text-[#5C5852] mb-1.5">
                   Category *
                 </label>
-                <select
-                  id="p-cat"
-                  value={categoryId}
-                  onChange={(e) => setCategoryId(e.target.value)}
-                  className="w-full px-3 py-2.5 rounded-lg bg-[#FAF8F5] border border-black/15 text-sm text-[#111111]"
-                >
-                  {categories.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
+                {categories.length === 0 ? (
+                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-800 space-y-1">
+                    <p>No categories found in Firestore yet.</p>
+                    <Link
+                      to="/admin/categories"
+                      className="inline-block font-semibold underline hover:text-amber-950"
+                    >
+                      Create a category first →
+                    </Link>
+                  </div>
+                ) : (
+                  <select
+                    id="p-cat"
+                    value={categoryId}
+                    onChange={(e) => setCategoryId(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-lg bg-[#FAF8F5] border border-black/15 text-sm text-[#111111]"
+                  >
+                    {categories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
 
               <div>
@@ -973,13 +1060,15 @@ export function AdminProductFormPage() {
 
               <div className="space-y-3">
                 <label className="block text-xs text-[#5C5852]">
-                  Additional Gallery Images (Optional, Multiple)
+                  Additional Gallery Images (Optional, {galleryImages.length} / {MAX_PRODUCT_GALLERY_IMAGES})
                 </label>
                 <label
                   className={`flex items-center justify-center gap-2 px-4 py-3 rounded-lg bg-[#FAF8F5] border border-dashed text-xs font-medium text-[#111111] transition-colors ${
                     uploadingGallery
                       ? 'border-[#FF5532] opacity-80 cursor-wait'
-                      : 'border-black/25 hover:border-[#FF5532] cursor-pointer'
+                      : galleryImages.length >= MAX_PRODUCT_GALLERY_IMAGES
+                        ? 'border-black/15 opacity-60 cursor-not-allowed'
+                        : 'border-black/25 hover:border-[#FF5532] cursor-pointer'
                   }`}
                 >
                   {uploadingGallery ? (
@@ -990,12 +1079,14 @@ export function AdminProductFormPage() {
                   <span>
                     {uploadingGallery
                       ? `Uploading gallery (${galleryUploadProgress}%)...`
-                      : 'Upload Gallery Images'}
+                      : galleryImages.length >= MAX_PRODUCT_GALLERY_IMAGES
+                        ? `Gallery limit reached (${MAX_PRODUCT_GALLERY_IMAGES})`
+                        : 'Upload Gallery Images'}
                   </span>
                   <input
                     type="file"
                     multiple
-                    disabled={uploadingGallery}
+                    disabled={uploadingGallery || galleryImages.length >= MAX_PRODUCT_GALLERY_IMAGES}
                     accept="image/jpeg,image/png,image/webp"
                     onChange={handleGalleryUpload}
                     className="sr-only"
@@ -1164,61 +1255,72 @@ export function AdminProductFormPage() {
             ))}
           </div>
 
-          <div className="rounded-xl bg-white border border-black/10 p-6 flex flex-wrap items-center justify-between gap-4">
-            <div className="flex flex-wrap items-center gap-6 text-sm text-[#111111]">
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={status === 'published'}
-                  onChange={(e) =>
-                    setStatus(e.target.checked ? 'published' : 'draft')
-                  }
-                />
-                <span>Publish immediately</span>
-              </label>
-
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={isFeatured}
-                  onChange={(e) => setIsFeatured(e.target.checked)}
-                />
-                <span>Featured</span>
-              </label>
-
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={isTrending}
-                  onChange={(e) => setIsTrending(e.target.checked)}
-                />
-                <span>Trending</span>
-              </label>
-            </div>
-
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() => navigate('/admin/products')}
-                className="px-4 py-2.5 rounded-lg bg-[#F3F0EA] text-xs font-medium text-[#111111]"
+          <div className="rounded-xl bg-white border border-black/10 p-6 space-y-4">
+            {error && (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700"
               >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={loadingProduct || saving || uploadingMain || uploadingGallery}
-                className="px-6 py-2.5 rounded-lg bg-[#FF5532] hover:bg-[#E24322] text-xs font-semibold text-white disabled:opacity-50 transition-colors"
-              >
-                {loadingProduct
-                  ? 'Loading...'
-                  : saving
-                    ? 'Saving...'
-                    : uploadingMain || uploadingGallery
-                      ? 'Uploading image...'
-                      : isEditing
-                        ? 'Save Changes'
-                        : 'Save Product'}
-              </button>
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-6 text-sm text-[#111111]">
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={status === 'published'}
+                    onChange={(e) =>
+                      setStatus(e.target.checked ? 'published' : 'draft')
+                    }
+                  />
+                  <span>Publish immediately</span>
+                </label>
+
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isFeatured}
+                    onChange={(e) => setIsFeatured(e.target.checked)}
+                  />
+                  <span>Featured</span>
+                </label>
+
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isTrending}
+                    onChange={(e) => setIsTrending(e.target.checked)}
+                  />
+                  <span>Trending</span>
+                </label>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => navigate('/admin/products')}
+                  className="px-4 py-2.5 rounded-lg bg-[#F3F0EA] text-xs font-medium text-[#111111]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={loadingProduct || saving || uploadingMain || uploadingGallery}
+                  className="px-6 py-2.5 rounded-lg bg-[#FF5532] hover:bg-[#E24322] text-xs font-semibold text-white disabled:opacity-50 transition-colors"
+                >
+                  {loadingProduct
+                    ? 'Loading...'
+                    : saving
+                      ? 'Saving...'
+                      : uploadingMain || uploadingGallery
+                        ? 'Uploading image...'
+                        : isEditing
+                          ? 'Save Changes'
+                          : 'Save Product'}
+                </button>
+              </div>
             </div>
           </div>
         </form>

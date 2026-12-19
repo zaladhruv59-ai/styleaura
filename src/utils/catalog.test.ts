@@ -4,10 +4,13 @@ import {
   buildComparisonMatrix,
   calculateDiscountPercent,
   filterAndSortProducts,
+  formatFirestoreErrorMessage,
   isValidPersistedImageUrl,
   slugify,
+  sortProductsNewestFirst,
   validateAffiliateUrl,
   validateImageUploadFile,
+  validateProductPayloadForSave,
   validateSafeHref,
 } from './catalog';
 import type { Product } from '../types';
@@ -120,6 +123,10 @@ test('isValidPersistedImageUrl rejects blob/data/empty URLs and accepts persiste
   assert.equal(isValidPersistedImageUrl('/uploads/products/173456-abcdef.webp'), true);
   assert.equal(isValidPersistedImageUrl('/src/assets/images/sample.jpg'), true);
   assert.equal(
+    isValidPersistedImageUrl('https://ik.imagekit.io/demo/styleaura/products/1.webp'),
+    true,
+  );
+  assert.equal(
     isValidPersistedImageUrl('https://firebasestorage.googleapis.com/v0/b/demo/o/products%2F1.webp?alt=media'),
     true,
   );
@@ -139,6 +146,81 @@ test('filterAndSortProducts filters by platform, search, price, and sorts', () =
     priceAsc.map((p) => p.id),
     ['p3', 'p2', 'p1'],
   );
+});
+
+test('sortProductsNewestFirst and newest filter sort using updatedAt/createdAt timestamps', () => {
+  const dated: Product[] = [
+    { ...SAMPLE_PRODUCTS[0], id: 'old', updatedAt: { seconds: 1700000000 } },
+    { ...SAMPLE_PRODUCTS[1], id: 'mid', createdAt: '2025-01-10T00:00:00.000Z' },
+    { ...SAMPLE_PRODUCTS[2], id: 'new', updatedAt: { toMillis: () => 1800000000000 } },
+  ];
+  assert.deepEqual(
+    sortProductsNewestFirst(dated).map((p) => p.id),
+    ['new', 'mid', 'old'],
+  );
+  assert.deepEqual(
+    filterAndSortProducts(dated, { sortBy: 'newest' }).map((p) => p.id),
+    ['new', 'mid', 'old'],
+  );
+});
+
+test('validateProductPayloadForSave catches Firestore rule limits before batch write', () => {
+  const validBase = {
+    name: 'Minimalist Ceramic Mug',
+    slug: 'minimalist-ceramic-mug',
+    description: 'Hand-finished stoneware mug.',
+    categoryId: 'cat-home',
+    categorySlug: 'home-decor',
+    currentPrice: 699,
+    mainImageUrl: 'https://ik.imagekit.io/demo/styleaura/products/mug.webp',
+    affiliateUrl: 'https://www.amazon.in/dp/B099999999?tag=styleaura-21',
+    galleryImages: Array.from({ length: 12 }, (_, idx) => ({
+      url: `https://ik.imagekit.io/demo/styleaura/product-gallery/${idx}.webp`,
+    })),
+  };
+  assert.equal(validateProductPayloadForSave(validBase).valid, true);
+
+  assert.equal(
+    validateProductPayloadForSave({
+      ...validBase,
+      galleryImages: Array.from({ length: 13 }, (_, idx) => ({
+        url: `https://ik.imagekit.io/demo/styleaura/product-gallery/${idx}.webp`,
+      })),
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateProductPayloadForSave({ ...validBase, rating: 5.5 }).valid,
+    false,
+  );
+  assert.equal(
+    validateProductPayloadForSave({ ...validBase, categoryId: 'bad id with spaces' }).valid,
+    false,
+  );
+  assert.equal(
+    validateProductPayloadForSave({ ...validBase, mainImageUrl: 'blob:http://localhost/tmp' }).valid,
+    false,
+  );
+});
+
+test('formatFirestoreErrorMessage converts raw JSON errors into clear admin guidance', () => {
+  const perm = formatFirestoreErrorMessage(
+    new Error(
+      JSON.stringify({
+        error: 'Missing or insufficient permissions.',
+        operationType: 'write',
+        path: 'products/prod-123',
+      }),
+    ),
+  );
+  assert.match(perm, /Permission denied for products\/prod-123/);
+  assert.match(perm, /verified admin account/);
+
+  const offline = formatFirestoreErrorMessage(new Error('Failed to get document because the client is offline.'));
+  assert.match(offline, /Database connection unavailable/);
+
+  const indexErr = formatFirestoreErrorMessage(new Error('The query requires an index.'));
+  assert.match(indexErr, /index/i);
 });
 
 test('buildComparisonMatrix aligns specs and marks missing fields clearly', () => {

@@ -92,7 +92,7 @@ export function HomePage() {
       filterAndSortProducts(products, {
         search: discoveryQuery,
         platform: discoveryPlatform,
-        sortBy: 'featured',
+        sortBy: 'newest',
       }).slice(0, 4),
     [products, discoveryQuery, discoveryPlatform],
   );
@@ -791,10 +791,10 @@ export function HomePage() {
           <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 mb-8">
             <div>
               <p className="text-xs font-medium text-[#FF5532] mb-1.5">
-                09. Quick Discovery Index
+                09. Latest Arrivals &amp; Quick Filter
               </p>
               <h2 className="font-display text-3xl font-semibold text-[#111111]">
-                Filter live across all partner stores.
+                Newest additions across partner stores.
               </h2>
             </div>
 

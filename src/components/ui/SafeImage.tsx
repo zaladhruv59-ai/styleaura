@@ -25,9 +25,11 @@ export function SafeImage({
   preferredWidth = 960,
   sizes,
 }: SafeImageProps) {
+  const [useRawFallback, setUseRawFallback] = useState(false);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    setUseRawFallback(false);
     setFailed(false);
   }, [src]);
 
@@ -46,7 +48,7 @@ export function SafeImage({
     );
   }
 
-  const imageKitOptimized = isImageKitUrl(src);
+  const imageKitOptimized = !useRawFallback && isImageKitUrl(src);
   const resolvedSrc = imageKitOptimized
     ? buildOptimizedImageKitUrl(src, { width: preferredWidth, quality: 84 })
     : src;
@@ -60,7 +62,13 @@ export function SafeImage({
       alt={alt}
       referrerPolicy="no-referrer"
       loading={eager ? 'eager' : 'lazy'}
-      onError={() => setFailed(true)}
+      onError={() => {
+        if (imageKitOptimized) {
+          setUseRawFallback(true);
+        } else {
+          setFailed(true);
+        }
+      }}
       className={className}
     />
   );

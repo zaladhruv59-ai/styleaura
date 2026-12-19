@@ -120,8 +120,12 @@ async function fetchImageKitUploadAuth(idToken: string): Promise<{
   }
 
   let payload: ImageKitAuthResponse = {};
+  let rawText = '';
   try {
-    payload = (await response.json()) as ImageKitAuthResponse;
+    rawText = await response.text();
+    if (rawText) {
+      payload = JSON.parse(rawText) as ImageKitAuthResponse;
+    }
   } catch {
     payload = {};
   }
@@ -137,8 +141,13 @@ async function fetchImageKitUploadAuth(idToken: string): Promise<{
         payload.error || 'Admin authentication is required to upload images to ImageKit.',
       );
     }
+    const plainFallback =
+      !payload.error && rawText && !rawText.trim().startsWith('<')
+        ? ` (${rawText.trim().slice(0, 140)})`
+        : '';
     throw new Error(
-      payload.error || `Failed to obtain ImageKit upload signature (HTTP ${response.status}).`,
+      payload.error ||
+        `Failed to obtain ImageKit upload signature (HTTP ${response.status})${plainFallback}.`,
     );
   }
 

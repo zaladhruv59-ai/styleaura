@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+import ImageKit from '@imagekit/nodejs';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 
@@ -11,9 +13,11 @@ export interface ApiRequestLike {
 }
 
 export interface ApiResponseLike {
-  status(code: number): ApiResponseLike;
-  json(payload: unknown): void;
-  setHeader(name: string, value: string): void;
+  status?: (code: number) => ApiResponseLike;
+  json?: (payload: unknown) => void;
+  setHeader: (name: string, value: string) => void;
+  statusCode?: number;
+  end?: (chunk?: string) => void;
 }
 
 interface FirebaseAppletConfig {
@@ -21,19 +25,59 @@ interface FirebaseAppletConfig {
   firestoreDatabaseId?: string;
 }
 
+const require = createRequire(import.meta.url);
 let cachedFirebaseConfig: FirebaseAppletConfig | null = null;
+
+function sendJson(res: ApiResponseLike, statusCode: number, payload: unknown): void {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  if (typeof res.status === 'function' && typeof res.json === 'function') {
+    const target = res.status(statusCode);
+    if (target && typeof target.json === 'function') {
+      target.json(payload);
+      return;
+    }
+    res.json(payload);
+    return;
+  }
+  res.statusCode = statusCode;
+  if (typeof res.end === 'function') {
+    res.end(JSON.stringify(payload));
+  }
+}
 
 export function getFirebaseProjectConfig(): FirebaseAppletConfig {
   if (cachedFirebaseConfig) return cachedFirebaseConfig;
 
-  const envProjectId = process.env.FIREBASE_PROJECT_ID?.trim();
-  const envDatabaseId = process.env.FIRESTORE_DATABASE_ID?.trim();
+  const envProjectId = (
+    process.env.FIREBASE_PROJECT_ID ||
+    process.env.VITE_FIREBASE_PROJECT_ID ||
+    ''
+  ).trim();
+  const envDatabaseId = (
+    process.env.FIRESTORE_DATABASE_ID ||
+    process.env.VITE_FIRESTORE_DATABASE_ID ||
+    ''
+  ).trim();
   if (envProjectId) {
     cachedFirebaseConfig = {
       projectId: envProjectId,
       firestoreDatabaseId: envDatabaseId || '(default)',
     };
     return cachedFirebaseConfig;
+  }
+
+  // Static require path allows @vercel/nft to bundle firebase-applet-config.json into Serverless Functions
+  try {
+    const bundled = require('../../firebase-applet-config.json') as Partial<FirebaseAppletConfig>;
+    if (bundled?.projectId) {
+      cachedFirebaseConfig = {
+        projectId: bundled.projectId,
+        firestoreDatabaseId: bundled.firestoreDatabaseId || '(default)',
+      };
+      return cachedFirebaseConfig;
+    }
+  } catch {
+    // Fall back to filesystem lookup below
   }
 
   const candidatePaths = [
@@ -79,12 +123,12 @@ export type AdminVerificationResult =
     }
   | {
       ok: false;
-      status: 401 | 403;
+      status: 401 | 403 | 500;
       error: string;
     };
 
 function extractBearerHeader(headers: Record<string, string | string[] | undefined>): string {
-  const raw = headers.authorization ?? headers.Authorization;
+  const raw = headers?.authorization ?? headers?.Authorization;
   if (Array.isArray(raw)) return raw[0] ?? '';
   return typeof raw === 'string' ? raw : '';
 }
@@ -102,6 +146,21 @@ export async function verifyAdminRequest(
     return { ok: false, status: 401, error: 'Missing bearer token.' };
   }
 
+  let firebaseConfig: FirebaseAppletConfig;
+  try {
+    firebaseConfig = getFirebaseProjectConfig();
+  } catch (err) {
+    console.error(
+      '[imagekit-auth] Server Firebase configuration error:',
+      err instanceof Error ? err.message : 'Unknown configuration error',
+    );
+    return {
+      ok: false,
+      status: 500,
+      error: 'Server Firebase configuration is missing. Ensure firebase-applet-config.json or FIREBASE_PROJECT_ID is available.',
+    };
+  }
+
   try {
     const adminAuth = getFirebaseAdminAuth();
     const decoded = await adminAuth.verifyIdToken(token);
@@ -117,9 +176,8 @@ export async function verifyAdminRequest(
       };
     }
 
-    const { projectId, firestoreDatabaseId } = getFirebaseProjectConfig();
-    const dbId = firestoreDatabaseId || '(default)';
-    const checkUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(dbId)}/documents/admins/${encodeURIComponent(decoded.uid)}`;
+    const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+    const checkUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(dbId)}/documents/admins/${encodeURIComponent(decoded.uid)}`;
 
     const resp = await fetch(checkUrl, {
       headers: { Authorization: `Bearer ${token}` },
@@ -138,7 +196,8 @@ export async function verifyAdminRequest(
 
     return { ok: false, status: 403, error: 'Admin privileges required.' };
   } catch (err) {
-    console.error('Admin verification failed:', err);
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('[imagekit-auth] Admin token verification failed:', message);
     return {
       ok: false,
       status: 401,
@@ -228,14 +287,17 @@ export function buildImageKitAuthPayload(
   ttlSeconds = 1800,
 ): ImageKitUploadAuthPayload {
   const safeTtl = Math.max(60, Math.min(3500, Math.floor(ttlSeconds)));
-  const token = crypto.randomUUID();
-  const expire = Math.floor(Date.now() / 1000) + safeTtl;
-  const signature = createImageKitUploadSignature(token, expire, config.privateKey);
+  const expireTimestamp = Math.floor(Date.now() / 1000) + safeTtl;
+
+  const client = new ImageKit({
+    privateKey: config.privateKey,
+  });
+  const authParams = client.helper.getAuthenticationParameters(undefined, expireTimestamp);
 
   return {
-    token,
-    expire,
-    signature,
+    token: authParams.token,
+    expire: authParams.expire,
+    signature: authParams.signature,
     publicKey: config.publicKey,
     urlEndpoint: config.urlEndpoint,
   };
@@ -245,141 +307,165 @@ export async function handleImageKitAuthHttp(
   req: ApiRequestLike,
   res: ApiResponseLike,
 ): Promise<void> {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  res.setHeader('Pragma', 'no-cache');
+  try {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
 
-  const method = (req.method || 'GET').toUpperCase();
-  if (method !== 'GET' && method !== 'POST') {
-    res.status(405).json({ error: 'Method not allowed. Use GET or POST.' });
-    return;
-  }
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'POST') {
+      sendJson(res, 405, { error: 'Method not allowed. Use GET or POST.' });
+      return;
+    }
 
-  const adminResult = await verifyAdminRequest(req.headers);
-  if (!adminResult.ok) {
-    res.status(adminResult.status).json({ error: adminResult.error });
-    return;
-  }
+    const adminResult = await verifyAdminRequest(req.headers || {});
+    if (!adminResult.ok) {
+      sendJson(res, adminResult.status, { error: adminResult.error });
+      return;
+    }
 
-  const configResult = getImageKitServerConfig();
-  if (!configResult.ok) {
-    res.status(503).json({
-      error: configResult.error,
-      missingEnv: configResult.missing,
+    const configResult = getImageKitServerConfig();
+    if (!configResult.ok) {
+      console.error(
+        '[imagekit-auth] Incomplete ImageKit environment configuration. Missing:',
+        configResult.missing.join(', '),
+      );
+      sendJson(res, 503, {
+        error: configResult.error,
+        missingEnv: configResult.missing,
+      });
+      return;
+    }
+
+    const authParams = buildImageKitAuthPayload(configResult.config);
+    sendJson(res, 200, authParams);
+  } catch (err) {
+    const safeMsg = err instanceof Error ? err.message : 'Unexpected server error';
+    console.error('[imagekit-auth] Unhandled error:', safeMsg);
+    sendJson(res, 500, {
+      error: 'Unable to generate ImageKit upload authentication parameters on the server.',
     });
-    return;
   }
+}
 
-  const authParams = buildImageKitAuthPayload(configResult.config);
-  res.status(200).json(authParams);
+function parseJsonBody(rawBody: unknown): Record<string, unknown> {
+  if (typeof rawBody === 'string') {
+    try {
+      const parsed = JSON.parse(rawBody) as unknown;
+      return typeof parsed === 'object' && parsed !== null
+        ? (parsed as Record<string, unknown>)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+  return typeof rawBody === 'object' && rawBody !== null
+    ? (rawBody as Record<string, unknown>)
+    : {};
 }
 
 export async function handleImageKitDeleteHttp(
   req: ApiRequestLike,
   res: ApiResponseLike,
 ): Promise<void> {
-  res.setHeader('Cache-Control', 'no-store');
+  try {
+    res.setHeader('Cache-Control', 'no-store');
 
-  const method = (req.method || 'POST').toUpperCase();
-  if (method !== 'POST' && method !== 'DELETE') {
-    res.status(405).json({ error: 'Method not allowed. Use POST or DELETE.' });
-    return;
-  }
+    const method = (req.method || 'POST').toUpperCase();
+    if (method !== 'POST' && method !== 'DELETE') {
+      sendJson(res, 405, { error: 'Method not allowed. Use POST or DELETE.' });
+      return;
+    }
 
-  const adminResult = await verifyAdminRequest(req.headers);
-  if (!adminResult.ok) {
-    res.status(adminResult.status).json({ error: adminResult.error });
-    return;
-  }
+    const adminResult = await verifyAdminRequest(req.headers || {});
+    if (!adminResult.ok) {
+      sendJson(res, adminResult.status, { error: adminResult.error });
+      return;
+    }
 
-  const configResult = getImageKitServerConfig();
-  if (!configResult.ok) {
-    res.status(200).json({ deleted: false, reason: 'ImageKit not configured' });
-    return;
-  }
+    const configResult = getImageKitServerConfig();
+    if (!configResult.ok) {
+      sendJson(res, 200, { deleted: false, reason: 'ImageKit not configured' });
+      return;
+    }
 
-  const body =
-    typeof req.body === 'object' && req.body !== null
-      ? (req.body as { url?: unknown; fileId?: unknown })
-      : {};
-  const targetUrl = typeof body.url === 'string' ? body.url.trim() : '';
-  const explicitFileId = typeof body.fileId === 'string' ? body.fileId.trim() : '';
+    const body = parseJsonBody(req.body);
+    const targetUrl = typeof body.url === 'string' ? body.url.trim() : '';
+    const explicitFileId = typeof body.fileId === 'string' ? body.fileId.trim() : '';
 
-  const endpointPrefix = `${configResult.config.urlEndpoint}/`;
-  let resolvedFileId = explicitFileId;
+    const client = new ImageKit({
+      privateKey: configResult.config.privateKey,
+    });
 
-  if (!resolvedFileId) {
-    if (!targetUrl || !targetUrl.startsWith(endpointPrefix)) {
-      res.status(200).json({ deleted: false });
+    const endpointPrefix = `${configResult.config.urlEndpoint}/`;
+    let resolvedFileId = explicitFileId;
+
+    if (!resolvedFileId) {
+      if (!targetUrl || !targetUrl.startsWith(endpointPrefix)) {
+        sendJson(res, 200, { deleted: false });
+        return;
+      }
+
+      try {
+        const parsedTarget = new URL(targetUrl);
+        const parsedEndpoint = new URL(configResult.config.urlEndpoint);
+        const basePath = parsedEndpoint.pathname.replace(/\/+$/, '');
+        let relPath = parsedTarget.pathname;
+        if (basePath && relPath.startsWith(basePath)) {
+          relPath = relPath.slice(basePath.length);
+        }
+        const cleanRelPath = relPath.startsWith('/') ? relPath : `/${relPath}`;
+        const segments = cleanRelPath.split('/').filter(Boolean);
+        const fileName = segments.pop();
+        const folderPath = segments.length > 0 ? `/${segments.join('/')}` : '/';
+
+        if (!fileName) {
+          sendJson(res, 200, { deleted: false });
+          return;
+        }
+
+        const escapedName = fileName.replace(/"/g, '\\"');
+        const files = await client.assets.list({
+          searchQuery: `name="${escapedName}"`,
+          path: folderPath,
+          limit: 5,
+        });
+
+        const fileItems = files.filter(
+          (item): item is Extract<typeof item, { fileId?: string; filePath?: string; url?: string }> =>
+            item.type !== 'folder' && 'filePath' in item,
+        );
+        const match =
+          fileItems.find((item) => item.filePath === cleanRelPath || item.url === targetUrl) ||
+          fileItems[0];
+        resolvedFileId = match?.fileId || '';
+      } catch (lookupErr) {
+        console.warn(
+          '[imagekit-delete] Asset lookup failed:',
+          lookupErr instanceof Error ? lookupErr.message : 'Unknown error',
+        );
+        sendJson(res, 200, { deleted: false });
+        return;
+      }
+    }
+
+    if (!resolvedFileId || !/^[a-zA-Z0-9_-]{6,128}$/.test(resolvedFileId)) {
+      sendJson(res, 200, { deleted: false });
       return;
     }
 
     try {
-      const parsedTarget = new URL(targetUrl);
-      const parsedEndpoint = new URL(configResult.config.urlEndpoint);
-      const basePath = parsedEndpoint.pathname.replace(/\/+$/, '');
-      let relPath = parsedTarget.pathname;
-      if (basePath && relPath.startsWith(basePath)) {
-        relPath = relPath.slice(basePath.length);
-      }
-      const cleanRelPath = relPath.startsWith('/') ? relPath : `/${relPath}`;
-      const segments = cleanRelPath.split('/').filter(Boolean);
-      const fileName = segments.pop();
-      const folderPath = segments.length > 0 ? `/${segments.join('/')}` : '/';
-
-      if (!fileName) {
-        res.status(200).json({ deleted: false });
-        return;
-      }
-
-      const escapedName = fileName.replace(/"/g, '\\"');
-      const searchQuery = encodeURIComponent(`name="${escapedName}"`);
-      const basicAuth = Buffer.from(`${configResult.config.privateKey}:`).toString('base64');
-
-      const searchResp = await fetch(
-        `https://api.imagekit.io/v1/files?searchQuery=${searchQuery}&path=${encodeURIComponent(folderPath)}&limit=5`,
-        {
-          headers: { Authorization: `Basic ${basicAuth}` },
-          signal: AbortSignal.timeout(5000),
-        },
-      );
-
-      if (searchResp.ok) {
-        const files = (await searchResp.json()) as Array<{
-          fileId?: string;
-          filePath?: string;
-          url?: string;
-        }>;
-        const match = files.find(
-          (item) => item.filePath === cleanRelPath || item.url === targetUrl,
-        ) || files[0];
-        if (match?.fileId) {
-          resolvedFileId = match.fileId;
-        }
-      }
-    } catch {
-      res.status(200).json({ deleted: false });
-      return;
+      await client.files.delete(resolvedFileId);
+      sendJson(res, 200, { deleted: true });
+    } catch (delErr) {
+      const msg = delErr instanceof Error ? delErr.message : 'Unknown error';
+      console.warn('[imagekit-delete] File delete warning:', msg);
+      sendJson(res, 200, { deleted: false });
     }
-  }
-
-  if (!resolvedFileId || !/^[a-zA-Z0-9_-]{6,128}$/.test(resolvedFileId)) {
-    res.status(200).json({ deleted: false });
-    return;
-  }
-
-  try {
-    const basicAuth = Buffer.from(`${configResult.config.privateKey}:`).toString('base64');
-    const delResp = await fetch(
-      `https://api.imagekit.io/v1/files/${encodeURIComponent(resolvedFileId)}`,
-      {
-        method: 'DELETE',
-        headers: { Authorization: `Basic ${basicAuth}` },
-        signal: AbortSignal.timeout(5000),
-      },
+  } catch (err) {
+    console.error(
+      '[imagekit-delete] Unhandled error:',
+      err instanceof Error ? err.message : 'Unknown error',
     );
-
-    res.status(200).json({ deleted: delResp.ok || delResp.status === 404 });
-  } catch {
-    res.status(200).json({ deleted: false });
+    sendJson(res, 500, { error: 'ImageKit delete endpoint encountered an internal error.' });
   }
 }

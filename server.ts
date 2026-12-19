@@ -11,7 +11,7 @@ import { createServer as createViteServer } from 'vite';
 import {
   handleImageKitAuthHttp,
   handleImageKitDeleteHttp,
-} from './api/_lib/imagekitAuth';
+} from './api/_lib/imagekitAuth.js';
 import firebaseConfig from './firebase-applet-config.json';
 
 dotenv.config();
